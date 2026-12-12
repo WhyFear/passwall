@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"passwall/internal/model"
 	"passwall/internal/repository"
@@ -58,7 +59,7 @@ func (f *fakeProxyService) GetProxiesByFilters(filters *repository.NodeFilter, s
 	return nil, 0, nil
 }
 
-func (f *fakeProxyService) GetProxyIDsAfter(uint, int) ([]uint, error) {
+func (f *fakeProxyService) GetProxyIDsAfter(uint, int, time.Time) ([]uint, error) {
 	return nil, nil
 }
 
@@ -82,6 +83,6 @@ func (f *fakeProxyService) PinProxy(id uint, pin bool) error {
 	return nil
 }
 
-func (f *fakeProxyService) BanProxy(ctx context.Context, req proxy.BanProxyReq) error {
-	return nil
+func (f *fakeProxyService) BanProxy(ctx context.Context, req proxy.BanProxyReq) (int64, error) {
+	return 0, nil
 }

@@ -31,11 +31,14 @@ func (f *unlockCheckFactory) GetUnlockChecker(detectorName application) (UnlockC
 	return nil, errors.New("unlock checker not found: " + string(detectorName))
 }
 
-func (f *unlockCheckFactory) GetAllUnlockCheckers() []UnlockCheck {
+func (f *unlockCheckFactory) GetAllUnlockCheckers(known map[string]bool) []UnlockCheck {
 	f.mutex.RLock()
 	defer f.mutex.RUnlock()
 	allCheckers := make([]UnlockCheck, 0, len(f.checkers))
-	for _, checker := range f.checkers {
+	for name, checker := range f.checkers {
+		if known[string(name)] {
+			continue
+		}
 		allCheckers = append(allCheckers, checker)
 	}
 	return allCheckers

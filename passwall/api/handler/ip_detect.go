@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 // IPDetectRequest 检测IP质量请求
@@ -42,7 +42,7 @@ func DetectIPQuality(configService service.ConfigService, ipDetectorService serv
 
 		cfg, err := configService.GetConfig()
 		if err != nil {
-			log.Errorln("get config failed: %v", err)
+			log.Errorf("get config failed: %T", err)
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"result": "fail", "status_code": http.StatusInternalServerError, "status_msg": "获取配置失败",
 			})
@@ -93,7 +93,7 @@ func BatchDetectIPQuality(configService service.ConfigService, ipDetectorService
 
 		cfg, err := configService.GetConfig()
 		if err != nil {
-			log.Errorln("get config failed: %v", err)
+			log.Errorf("get config failed: %T", err)
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"result": "fail", "status_code": http.StatusInternalServerError, "status_msg": "获取配置失败",
 			})

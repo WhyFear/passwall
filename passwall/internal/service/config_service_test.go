@@ -173,7 +173,7 @@ func TestConfigServiceUpdatePreservesRedactedSecrets(t *testing.T) {
 		}}},
 		"cron_jobs": []map[string]interface{}{{
 			"name": "job", "schedule": "0 0 0 1 1 *", "webhook": []map[string]interface{}{{
-				"name": "hook", "method": "POST", "url": "https://new-endpoint", "header": "", "body": "",
+				"name": "hook", "method": "POST", "url": "https://93.184.216.34/new-endpoint", "header": "", "body": "",
 			}},
 		}},
 	})
@@ -198,7 +198,7 @@ func TestConfigServiceUpdateDoesNotCarryOmittedSecretsToNewEndpoints(t *testing.
 		}}},
 		"cron_jobs": []map[string]interface{}{{
 			"name": "job", "schedule": "0 0 0 1 1 *", "webhook": []map[string]interface{}{{
-				"name": "hook", "method": "POST", "url": "https://new-endpoint",
+				"name": "hook", "method": "POST", "url": "https://93.184.216.34/new-endpoint",
 			}},
 		}},
 	})
@@ -214,7 +214,7 @@ func TestConfigServiceUpdateDoesNotCarryOmittedSecretsToNewEndpoints(t *testing.
 	require.NoError(t, json.Unmarshal([]byte(repo.values["cron_jobs"]), &cronJobs))
 	require.Len(t, cronJobs, 1)
 	require.Len(t, cronJobs[0].Webhook, 1)
-	assert.Equal(t, "https://new-endpoint", cronJobs[0].Webhook[0].URL)
+	assert.Equal(t, "https://93.184.216.34/new-endpoint", cronJobs[0].Webhook[0].URL)
 	assert.Empty(t, cronJobs[0].Webhook[0].Header)
 	assert.Empty(t, cronJobs[0].Webhook[0].Body)
 }
@@ -448,4 +448,44 @@ func (s *fakeConfigStatistics) Restart(cfg config.ClashAPIConfig) error {
 		return err
 	}
 	return nil
+}
+
+func TestUpdateUnrelatedSettingLeavesLegacyWebhooksAlone(t *testing.T) {
+	prepareConfigServiceTestEnv(t)
+	const jobs = `[{"name":"legacy","auto_ban":{"unit_version":2},"webhook":[{"url":"http://10.0.0.1/run"},{"url":"http://10.0.0.2/run"}]}]`
+	repo := &fakeSystemConfigRepo{values: map[string]string{"cron_jobs": jobs}}
+	require.NoError(t, NewConfigService(repo).UpdateConfig(map[string]any{"concurrent": 9}))
+	require.Equal(t, jobs, repo.values["cron_jobs"])
+}
+
+func TestPrivateTargetsAreDeploymentOnlyAndCheckedBeforeSave(t *testing.T) {
+	prepareConfigServiceTestEnv(t)
+	path := os.Getenv("CONFIG_PATH")
+	require.NoError(t, os.WriteFile(path, []byte(`
+concurrent: 7
+webhook_private_targets:
+  - method: PUT
+    url: http://10.0.0.9/run
+    ips: [10.0.0.9]
+`), 0600))
+	repo := &fakeSystemConfigRepo{values: map[string]string{}}
+	svc := NewConfigService(repo)
+	cfg, err := svc.GetConfig()
+	require.NoError(t, err)
+	require.Len(t, cfg.WebhookPrivateTargets, 1)
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "10.0.0.9")
+	hook := config.WebhookConfig{Method: "PUT", URL: "http://10.0.0.9/run"}
+	jobs := []config.CronJob{{Name: "test", Webhook: []config.WebhookConfig{hook}}}
+	require.NoError(t, svc.UpdateConfig(map[string]any{"cron_jobs": jobs}))
+	before := repo.values["cron_jobs"]
+	jobs[0].Webhook[0].URL += "?secret"
+	err = svc.UpdateConfig(map[string]any{"cron_jobs": jobs, "webhook_private_targets": []string{"unsafe"}})
+	var invalid *WebhookConfigError
+	require.ErrorAs(t, err, &invalid)
+	require.Equal(t, WebhookConfigError{Job: 1, Target: 1, Reason: "blocked"}, *invalid)
+	require.NotContains(t, err.Error(), "secret")
+	require.Equal(t, before, repo.values["cron_jobs"])
+	require.NotContains(t, repo.values, "webhook_private_targets")
 }

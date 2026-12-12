@@ -128,6 +128,7 @@ func TestUpdateConfigReturnsSemanticAndInternalStatuses(t *testing.T) {
 		err  error
 		want int
 	}{
+		{name: "webhook", err: &service.WebhookConfigError{Job: 1, Target: 2, Reason: "blocked"}, want: http.StatusUnprocessableEntity},
 		{name: "semantic", err: service.ErrInvalidConfig, want: http.StatusUnprocessableEntity},
 		{name: "internal", err: errors.New("database failed"), want: http.StatusInternalServerError},
 	} {
@@ -142,6 +143,9 @@ func TestUpdateConfigReturnsSemanticAndInternalStatuses(t *testing.T) {
 			router.ServeHTTP(response, request)
 
 			require.Equal(t, test.want, response.Code)
+			if test.name == "webhook" {
+				require.JSONEq(t, `{"error":"Invalid webhook","job":1,"webhook":2,"reason":"blocked"}`, response.Body.String())
+			}
 			assert.Equal(t, 1, service.updateCalls)
 		})
 	}

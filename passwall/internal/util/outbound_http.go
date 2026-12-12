@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var errOutboundDNS = errors.New("outbound host could not be resolved")
+
 type outboundResolver interface {
 	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
 }
@@ -148,7 +150,7 @@ func resolveSafeAddresses(ctx context.Context, host string, resolver outboundRes
 
 	addresses, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil || len(addresses) == 0 {
-		return nil, errors.New("outbound host could not be resolved")
+		return nil, errOutboundDNS
 	}
 	for i := range addresses {
 		address, ok := netip.AddrFromSlice(addresses[i].IP)

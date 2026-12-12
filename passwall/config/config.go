@@ -2,23 +2,25 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
 
 // Config 应用程序配置
 type Config struct {
-	Token      string                          `yaml:"token" json:"-"`
-	Concurrent int                             `yaml:"concurrent" json:"concurrent"`
-	Server     Server                          `yaml:"server" json:"server"`
-	Database   Database                        `yaml:"database" json:"database"`
-	Proxy      Proxy                           `yaml:"proxy" json:"proxy"`
-	IPCheck    IPCheckConfig                   `yaml:"ip_check" json:"ip_check"`
-	ClashAPI   ClashAPIConfig                  `yaml:"clash_api" json:"clash_api"`
-	CronJobs   []CronJob                       `yaml:"cron_jobs" json:"cron_jobs"`
-	DefaultSub DefaultSubscriptionUpdateConfig `yaml:"default_sub" json:"default_sub"`
+	WebhookPrivateTargets []WebhookPrivateTarget          `yaml:"webhook_private_targets" json:"-"`
+	Token                 string                          `yaml:"token" json:"-"`
+	Concurrent            int                             `yaml:"concurrent" json:"concurrent"`
+	Server                Server                          `yaml:"server" json:"server"`
+	Database              Database                        `yaml:"database" json:"database"`
+	Proxy                 Proxy                           `yaml:"proxy" json:"proxy"`
+	IPCheck               IPCheckConfig                   `yaml:"ip_check" json:"ip_check"`
+	ClashAPI              ClashAPIConfig                  `yaml:"clash_api" json:"clash_api"`
+	CronJobs              []CronJob                       `yaml:"cron_jobs" json:"cron_jobs"`
+	DefaultSub            DefaultSubscriptionUpdateConfig `yaml:"default_sub" json:"default_sub"`
 }
 
 type DefaultSubscriptionUpdateConfig struct {
@@ -102,6 +104,12 @@ type CronJob struct {
 	Webhook   []WebhookConfig `yaml:"webhook" json:"webhook"`
 }
 
+type WebhookPrivateTarget struct {
+	Method string       `yaml:"method"`
+	URL    string       `yaml:"url"`
+	IPs    []netip.Addr `yaml:"ips"`
+}
+
 type WebhookConfig struct {
 	Name   string `yaml:"name" json:"name"`
 	Method string `yaml:"method" json:"method"`
@@ -151,7 +159,7 @@ func LoadConfig() (*Config, error) {
 		config.IPCheck.IPInfo.Scamalytics.Host = ""
 		config.IPCheck.IPInfo.Scamalytics.User = ""
 		config.IPCheck.IPInfo.Scamalytics.APIKey = ""
-		log.Errorln("Scamalytics configuration is incomplete. Please set SCAMALYTICS_HOST, SCAMALYTICS_USER, and SCAMALYTICS_API_KEY.")
+		log.Errorf("Scamalytics configuration is incomplete. Please set SCAMALYTICS_HOST, SCAMALYTICS_USER, and SCAMALYTICS_API_KEY.")
 	}
 
 	return &config, nil

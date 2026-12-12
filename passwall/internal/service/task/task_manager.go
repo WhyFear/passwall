@@ -19,7 +19,17 @@ func IsConflictError(err error) bool {
 	return errors.Is(err, ErrTaskConflict) || errors.Is(err, ErrTaskAlreadyRunning)
 }
 
-// TaskType 任务类型
+// BatchError counts execution errors, not negative measurement results.
+type BatchError struct{ Failed, Skipped, Total int }
+
+func (e *BatchError) Error() string {
+	message := fmt.Sprintf("%d of %d operations failed", e.Failed, e.Total)
+	if e.Skipped > 0 {
+		message += fmt.Sprintf(", %d skipped", e.Skipped)
+	}
+	return message
+}
+
 type TaskType string
 
 const (
@@ -50,6 +60,21 @@ type TaskAccess struct {
 	Mode       AccessMode `json:"mode"`
 }
 
+func GlobalSpec(kind TaskType, total int) TaskSpec {
+	spec := TaskSpec{Type: kind, Total: total}
+	switch kind {
+	case TaskTypeCheckIp:
+		spec.Accesses = []TaskAccess{{Resource: ResourceProxies, Mode: AccessModeRead}, {Resource: ResourceIPDetection, Mode: AccessModeWrite}}
+	case TaskTypeSpeedTest, TaskTypeBanProxy:
+		historyMode := AccessModeRead
+		if kind == TaskTypeSpeedTest {
+			historyMode = AccessModeWrite
+		}
+		spec.Accesses = []TaskAccess{{Resource: ResourceProxies, Mode: AccessModeWrite}, {Resource: ResourceSpeedHistory, Mode: historyMode}}
+	}
+	return spec
+}
+
 type TaskSpec struct {
 	Type       TaskType
 	ResourceID uint
@@ -68,6 +93,7 @@ const (
 
 // TaskManager 任务管理器接口
 type TaskManager interface {
+	WaitForAccess(context.Context, TaskSpec) error
 	// StartTask 开始一个新任务（全局任务，ResourceID 为 0）
 	StartTask(ctx context.Context, taskType TaskType, total int) (context.Context, bool)
 
@@ -199,11 +225,7 @@ func (m *defaultTaskManager) startTaskWithSpec(ctx context.Context, spec TaskSpe
 
 	key := m.getTaskKey(spec.Type, spec.ResourceID)
 
-	// 检查是否有同类型同资源任务正在运行或取消中
-	if t, exists := m.tasks[key]; exists && isActiveState(t.status.State) {
-		return nil, 0, false
-	}
-	if m.hasConflictingAccessLocked(spec.Accesses) {
+	if m.conflictLocked(spec) != nil {
 		return nil, 0, false
 	}
 
@@ -231,23 +253,43 @@ func (m *defaultTaskManager) startTaskWithSpec(ctx context.Context, spec TaskSpe
 	return ctx, t.runID, true
 }
 
-func (m *defaultTaskManager) hasConflictingAccessLocked(accesses []TaskAccess) bool {
-	if len(accesses) == 0 {
-		return false
+func (m *defaultTaskManager) WaitForAccess(ctx context.Context, spec TaskSpec) error {
+	for {
+		m.mu.RLock()
+		closing := m.closing
+		done := m.conflictLocked(spec)
+		m.mu.RUnlock()
+		if closing {
+			return context.Canceled
+		}
+		if done == nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+		}
+	}
+}
+
+func (m *defaultTaskManager) conflictLocked(spec TaskSpec) <-chan struct{} {
+	if t := m.tasks[m.getTaskKey(spec.Type, spec.ResourceID)]; t != nil && isActiveState(t.status.State) {
+		return t.doneChan
 	}
 	for _, existing := range m.tasks {
 		if !isActiveState(existing.status.State) {
 			continue
 		}
-		for _, currentAccess := range accesses {
-			for _, existingAccess := range existing.accesses {
-				if accessesConflict(currentAccess, existingAccess) {
-					return true
+		for _, access := range spec.Accesses {
+			for _, held := range existing.accesses {
+				if accessesConflict(access, held) {
+					return existing.doneChan
 				}
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 func accessesConflict(first TaskAccess, second TaskAccess) bool {

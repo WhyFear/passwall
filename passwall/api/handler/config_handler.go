@@ -213,6 +213,11 @@ func (h *ConfigHandler) UpdateConfig(c *gin.Context) {
 	}
 
 	if err := h.configService.UpdateConfig(updates); err != nil {
+		var webhookErr *service.WebhookConfigError
+		if errors.As(err, &webhookErr) {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Invalid webhook", "job": webhookErr.Job, "webhook": webhookErr.Target, "reason": webhookErr.Reason})
+			return
+		}
 		if errors.Is(err, service.ErrInvalidConfig) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Invalid configuration"})
 			return

@@ -110,7 +110,6 @@ export const useNodesQuery = (api = subscriptionApi, options = {}) => {
     } catch (error) {
       if (controller.signal.aborted) return;
       message.error('附加数据加载失败');
-      console.error(error);
       setNodes(prevNodes => prevNodes.map(node => (
         ids.includes(node.id)
           ? {...node, metadata_loading: false, metadata_error: true}
@@ -151,7 +150,6 @@ export const useNodesQuery = (api = subscriptionApi, options = {}) => {
     } catch (error) {
       if (controller.signal.aborted) return;
       message.error('获取节点列表失败');
-      console.error(error);
     } finally {
       if (!controller.signal.aborted) {
         setLoading(false);

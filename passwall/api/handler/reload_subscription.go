@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 
 	"passwall/internal/service"
 	"passwall/internal/service/proxy"
@@ -33,7 +33,7 @@ func ReloadSubscription(ctx context.Context, subscriptionManager proxy.Subscript
 		// 获取当前配置以检查是否使用代理
 		cfg, err := configService.GetConfig()
 		if err != nil {
-			log.Errorln("获取订阅刷新配置失败，error type: %T", err)
+			log.Errorf("获取订阅刷新配置失败，error type: %T", err)
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"result":      "error",
 				"status_code": http.StatusInternalServerError,

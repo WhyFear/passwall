@@ -27,6 +27,20 @@ const {TabPane} = Tabs;
 const {Option} = Select;
 const AUTO_BAN_UNIT_VERSION = 2;
 
+export const configSaveError = error => {
+  const details = error.response?.data;
+  if (details?.webhook) {
+    const reason = {
+      blocked: '目标不在允许范围内',
+      dns_failed: '无法解析目标域名',
+      invalid_url: '地址或请求方法无效',
+    }[details.reason] || '目标校验失败';
+    return `定时任务 #${details.job} 的 Webhook #${details.webhook} 保存失败，${reason}`;
+  } else {
+    return '保存配置失败: ' + error.message;
+  }
+};
+
 const ConfigPage = () => {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
@@ -112,7 +126,7 @@ const ConfigPage = () => {
       message.success('配置保存成功');
       loadConfig(); // 重新加载以确认
     } catch (error) {
-      message.error('保存配置失败: ' + error.message);
+      message.error(configSaveError(error));
     } finally {
       setLoading(false);
     }
@@ -341,8 +355,8 @@ const ConfigPage = () => {
                       <Row gutter={8}>
                         <Col span={8}>
                           <Form.Item {...restField} name={[name, 'auto_ban', 'success_rate_threshold']}
-                                     label="成功率阈值">
-                            <InputNumber step={1} min={0} max={100} placeholder="50" style={{width: '100%'}}/>
+                                     label="成功率 ≤（%）">
+                            <InputNumber step={1} min={0} max={100} placeholder="0" style={{width: '100%'}}/>
                           </Form.Item>
                         </Col>
                         <Col span={8}>

@@ -1,7 +1,9 @@
 package model
 
 import (
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // SubscriptionType 订阅类型
@@ -45,4 +47,14 @@ type SubscriptionConfig struct {
 
 func (SubscriptionConfig) TableName() string {
 	return "subscription_configs"
+}
+
+// ValidText checks PostgreSQL text compatibility without rewriting identities.
+func ValidText(values ...string) bool {
+	for _, value := range values {
+		if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
+			return false
+		}
+	}
+	return true
 }

@@ -60,7 +60,6 @@ const SubscriptionPage = () => {
       }));
     } catch (error) {
       message.error(`获取订阅列表失败: ${error.message || '未知错误'}`);
-      console.error(error);
       // 重置到第一页
       setPagination(prev => ({...prev, current: 1}));
     } finally {
@@ -200,7 +199,6 @@ const SubscriptionPage = () => {
       }
     } catch (error) {
       message.error('任务执行失败：' + error.message);
-      console.error(error);
     }
   };
 
@@ -297,8 +295,11 @@ const SubscriptionPage = () => {
         return;
       }
 
-      const successMsg = values.upload_type === 'url_list' ? '批量导入任务已启动' : '添加订阅成功';
-      message.success(successMsg);
+      if (data.rejected_count > 0) {
+        message.warning(`已导入 ${data.proxy_count} 个节点，跳过 ${data.rejected_count} 个异常节点`);
+      } else {
+        message.success(values.upload_type === 'url_list' ? '批量导入任务已启动' : '添加订阅成功');
+      }
       setModalVisible(false);
       await fetchSubscriptions(pagination.current, pagination.pageSize);
     } catch (error) {
@@ -306,7 +307,6 @@ const SubscriptionPage = () => {
         message.error('请填写必填字段');
       } else {
         message.error(`添加订阅失败: ${error.response?.data?.status_msg || error.message || '未知错误'}`);
-        console.error(error);
       }
     } finally {
       setLoading(false);
@@ -325,7 +325,6 @@ const SubscriptionPage = () => {
       }
     } catch (error) {
       message.error('删除订阅失败：' + error.message);
-      console.error(error);
     } finally {
       setDeletingIds(prev => prev.filter(deletingId => deletingId !== id));
     }

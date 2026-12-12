@@ -89,7 +89,6 @@ const NodesPage = () => {
     } catch (error) {
       if (!detailRequests.isCurrent(detailGeneration) || !historyRequests.isCurrent(historyGeneration)) return;
       message.error('获取节点历史失败');
-      console.error(error);
     } finally {
       if (detailRequests.isCurrent(detailGeneration) && historyRequests.isCurrent(historyGeneration)) {
         setHistoryLoading(false);
@@ -113,7 +112,6 @@ const NodesPage = () => {
     } catch (error) {
       if (!detailRequests.isCurrent(detailGeneration)) return;
       message.error('获取节点分享链接失败：' + error.message);
-      console.error(error);
     }
   };
 
@@ -133,7 +131,6 @@ const NodesPage = () => {
     } catch (error) {
       if (!detailRequests.isCurrent(detailGeneration)) return;
       message.error('获取节点详情失败');
-      console.error(error);
     }
   };
 
@@ -153,7 +150,6 @@ const NodesPage = () => {
       }
     } catch (error) {
       message.error('获取节点类型失败');
-      console.error(error);
     }
   }, []);
 
@@ -170,7 +166,6 @@ const NodesPage = () => {
     } catch (error) {
       console.error('获取国家代码失败');
       setCountryCodes([]);
-      console.error(error);
     }
   }, []);
 
@@ -184,7 +179,6 @@ const NodesPage = () => {
       }
     } catch (error) {
       setUnlockApps([]);
-      console.error(error);
     }
   }, []);
   const fetchIPCheckConfig = useCallback(async () => {
@@ -193,7 +187,6 @@ const NodesPage = () => {
       setIPCheckConfig(data?.ip_check || null);
     } catch (error) {
       setIPCheckConfig(null);
-      console.error('获取IP检测配置失败', error);
     }
   }, []);
   // 获取任务状态
@@ -318,7 +311,6 @@ const NodesPage = () => {
       setShareConfigs(Array.isArray(data) ? data : []);
     } catch (error) {
       message.error('获取分享配置失败');
-      console.error(error);
     } finally {
       setShareLoading(false);
     }
@@ -369,7 +361,6 @@ const NodesPage = () => {
     } catch (error) {
       if (error?.errorFields) return;
       message.error('保存分享配置失败: ' + (error?.message || '未知错误'));
-      console.error(error);
     }
   };
 
@@ -380,7 +371,6 @@ const NodesPage = () => {
       await fetchShareConfigs();
     } catch (error) {
       message.error('启用分享链接失败');
-      console.error(error);
     }
   };
 
@@ -391,7 +381,6 @@ const NodesPage = () => {
       await fetchShareConfigs();
     } catch (error) {
       message.error('失效分享链接失败');
-      console.error(error);
     }
   };
 
@@ -412,7 +401,6 @@ const NodesPage = () => {
           await fetchShareConfigs();
         } catch (error) {
           message.error('删除分享链接失败');
-          console.error(error);
         }
       }
     });
@@ -468,7 +456,6 @@ const NodesPage = () => {
       await openShareModal();
     } catch (error) {
       message.error('打开分享管理失败');
-      console.error(error);
     }
   };
 
@@ -500,7 +487,6 @@ const NodesPage = () => {
     } catch (error) {
       if (error?.errorFields) return;
       message.error('快速唤醒失败：' + error.message);
-      console.error(error);
     } finally {
       setQuickWakeLoading(false);
     }
@@ -541,7 +527,6 @@ const NodesPage = () => {
       }
     } catch (error) {
       message.error('测速失败：' + error.message);
-      console.error(error);
     }
   };
   // 处理IP检测
@@ -558,7 +543,6 @@ const NodesPage = () => {
       }
     } catch (error) {
       message.error('IP检测失败：' + error.message);
-      console.error(error);
     }
   };
 
@@ -580,7 +564,6 @@ const NodesPage = () => {
       }
     } catch (error) {
       message.error('启动检测失败：' + error.message);
-      console.error(error);
     }
   };
 
@@ -599,7 +582,6 @@ const NodesPage = () => {
       }
     } catch (error) {
       message.error((currentPinned ? '取消置顶' : '置顶') + '失败：' + error.message);
-      console.error(error);
     }
   };
 
@@ -651,7 +633,7 @@ const NodesPage = () => {
           <p>{content}</p>
           <div style={{marginTop: '15px'}}>
             <div style={{marginBottom: '10px'}}>
-              <span style={{display: 'inline-block', width: '180px'}}>成功率阈值(%)：</span>
+              <span style={{display: 'inline-block', width: '180px'}}>成功率 ≤（%）</span>
               <InputNumber
                 min={0}
                 max={100}
@@ -709,13 +691,11 @@ const NodesPage = () => {
             }
           } catch (error) {
             message.error('任务提交失败失败：' + error.message);
-            console.error(error);
           }
         }
       });
     } catch (error) {
       message.error('打开对话框失败：' + error.message);
-      console.error(error);
     }
   };
 

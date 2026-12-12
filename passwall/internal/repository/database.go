@@ -1,13 +1,18 @@
 package repository
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+	"gorm.io/gorm/utils"
 
 	"passwall/config"
 	"passwall/internal/model"
@@ -32,7 +37,7 @@ func InitDB(dbConfig config.Database) (*gorm.DB, error) {
 	}
 
 	// 连接数据库
-	DB, err = gorm.Open(dialector, &gorm.Config{})
+	DB, err = gorm.Open(dialector, &gorm.Config{Logger: newDBLogger(log.New(os.Stdout, "", log.LstdFlags))})
 	if err != nil {
 		return nil, err
 	}
@@ -108,4 +113,69 @@ func ensurePerformanceIndexes(db *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// GORM Scan replaces the session logger with its own recorder before formatting SQL.
+func init() {
+	logger.RecorderParamsFilter = dbLogger{}.ParamsFilter
+}
+
+// Keep ParamsFilter on the outer logger: GORM checks it before expanding bind values.
+type dbLogger struct {
+	writer logger.Writer
+	level  logger.LogLevel
+}
+
+func newDBLogger(w logger.Writer) logger.Interface {
+	return dbLogger{writer: w, level: logger.Warn}
+}
+
+func (l dbLogger) LogMode(level logger.LogLevel) logger.Interface {
+	l.level = level
+	return l
+}
+
+func (dbLogger) ParamsFilter(_ context.Context, sql string, _ ...any) (string, []any) {
+	return sql, nil
+}
+
+func (l dbLogger) Info(context.Context, string, ...any) {
+	if l.level >= logger.Info {
+		l.writer.Printf("%s database operation", utils.FileWithLineNum())
+	}
+}
+
+func (l dbLogger) Warn(context.Context, string, ...any) {
+	if l.level >= logger.Warn {
+		l.writer.Printf("%s database warning", utils.FileWithLineNum())
+	}
+}
+
+func (l dbLogger) Error(context.Context, string, ...any) {
+	if l.level >= logger.Error {
+		l.writer.Printf("%s database operation failed", utils.FileWithLineNum())
+	}
+}
+
+func (l dbLogger) Trace(_ context.Context, begin time.Time, fc func() (string, int64), err error) {
+	if l.level <= logger.Silent || errors.Is(err, gorm.ErrRecordNotFound) {
+		return
+	}
+	elapsed := time.Since(begin)
+	status := "SQL"
+	switch {
+	case err != nil:
+		var state interface{ SQLState() string }
+		if errors.As(err, &state) {
+			status = "SQLSTATE " + state.SQLState()
+		} else {
+			status = fmt.Sprintf("database error %T", err)
+		}
+	case l.level >= logger.Warn && elapsed > 200*time.Millisecond:
+		status = "SLOW SQL"
+	case l.level < logger.Info:
+		return
+	}
+	sql, rows := fc()
+	l.writer.Printf("%s %s [%s] [rows:%d] %s", utils.FileWithLineNum(), status, elapsed, rows, sql)
 }

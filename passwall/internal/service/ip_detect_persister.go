@@ -9,7 +9,7 @@ import (
 	"passwall/internal/model"
 	"passwall/internal/repository"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type ipDetectPersister struct {
@@ -46,7 +46,7 @@ func (p *ipDetectPersister) PersistMissing(proxyID uint, resp *detector.Detectio
 
 func (p *ipDetectPersister) persist(proxyID uint, resp *detector.DetectionResult, onlyMissing bool) error {
 	if resp.BaseInfo == nil {
-		log.Warnln("ip base info is empty, proxy id: %v", proxyID)
+		log.Warnf("ip base info is empty, proxy id: %v", proxyID)
 		return nil
 	}
 
@@ -55,14 +55,14 @@ func (p *ipDetectPersister) persist(proxyID uint, resp *detector.DetectionResult
 		return err
 	}
 	if len(ipAddressIDByIP) == 0 {
-		log.Infoln("ip address is empty, skip..., proxy id: %v", proxyID)
+		log.Infof("ip address is empty, skip..., proxy id: %v", proxyID)
 		return nil
 	}
 
 	for ip, ipInfoResultList := range resp.IPInfoResultMap {
 		ipAddressID := ipAddressIDByIP[ip]
 		if ipAddressID == 0 {
-			log.Errorln("ip address id is empty, proxy id: %v, ip: %v", proxyID, ip)
+			log.Errorf("ip address id is empty, proxy id: %v, ip: %v", proxyID, ip)
 			continue
 		}
 		if err := p.persistIPInfo(proxyID, ipAddressID, ipInfoResultList, onlyMissing); err != nil {
@@ -102,7 +102,7 @@ func (p *ipDetectPersister) persistAddress(proxyID uint, ip string, ipType uint)
 		IPType: ipType,
 	}
 	if err := p.ipAddressRepo.CreateOrIgnore(ipAddress); err != nil {
-		log.Errorln("create or update ip address failed, proxy id: %v, err: %v", proxyID, err)
+		log.Errorf("create or update ip address failed, proxy id: %v, err: %T", proxyID, err)
 		return 0, err
 	}
 	if err := p.proxyIPAddress.CreateOrUpdate(&model.ProxyIPAddress{
@@ -110,7 +110,7 @@ func (p *ipDetectPersister) persistAddress(proxyID uint, ip string, ipType uint)
 		IPAddressesID: ipAddress.ID,
 		IPType:        ipType,
 	}); err != nil {
-		log.Errorln("create or update proxy ip address failed, proxy id: %v, err: %v", proxyID, err)
+		log.Errorf("create or update proxy ip address failed, proxy id: %v, err: %T", proxyID, err)
 		return 0, err
 	}
 	return ipAddress.ID, nil
@@ -143,7 +143,7 @@ func (p *ipDetectPersister) persistIPInfo(proxyID uint, ipAddressID uint, ipInfo
 		})
 	}
 	if err := p.ipInfoRepo.BatchCreateOrUpdate(ipInfoList); err != nil {
-		log.Errorln("create or update ip info failed, proxy id: %v, err: %v", proxyID, err)
+		log.Errorf("create or update ip info failed, proxy id: %v, err: %T", proxyID, err)
 		return err
 	}
 	return p.persistBaseInfo(proxyID, ipAddressID, riskLevelMap, countryCodeMap, onlyMissing)
@@ -151,7 +151,7 @@ func (p *ipDetectPersister) persistIPInfo(proxyID uint, ipAddressID uint, ipInfo
 
 func (p *ipDetectPersister) persistBaseInfo(proxyID uint, ipAddressID uint, riskLevelMap map[ipinfo.IPRiskType]int, countryCodeMap map[string]int, onlyMissing bool) error {
 	if len(riskLevelMap) == 0 && len(countryCodeMap) == 0 {
-		log.Infoln("ip base info is empty, skip..., proxy id: %v", proxyID)
+		log.Infof("ip base info is empty, skip..., proxy id: %v", proxyID)
 		return nil
 	}
 
@@ -190,7 +190,7 @@ func (p *ipDetectPersister) persistBaseInfo(proxyID uint, ipAddressID uint, risk
 		RiskLevel:     string(riskLevel),
 		CountryCode:   countryCode,
 	}); err != nil {
-		log.Errorln("create or update ip base info failed, proxy id: %v, err: %v", proxyID, err)
+		log.Errorf("create or update ip base info failed, proxy id: %v, err: %T", proxyID, err)
 		return err
 	}
 	return nil
@@ -210,7 +210,7 @@ func (p *ipDetectPersister) persistUnlockInfo(proxyID uint, ipAddressID uint, re
 		}
 	}
 	if err := p.ipUnlockInfoRepo.BatchCreateOrUpdate(ipUnlockInfoList); err != nil {
-		log.Errorln("create or update ip unlock info failed, proxy id: %v, err: %v", proxyID, err)
+		log.Errorf("create or update ip unlock info failed, proxy id: %v, err: %T", proxyID, err)
 		return err
 	}
 	return nil

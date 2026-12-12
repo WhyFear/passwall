@@ -46,7 +46,7 @@ func (p *PrimeVideoUnlockCheck) Check(ctx context.Context, ipProxy *model.IPProx
 	url := "https://www.primevideo.com"
 	content, err := util.GetUrlWithHeadersContext(ctx, ipProxy.ProxyClient, url, headers)
 	if err != nil {
-		log.Printf("PrimeVideo check request failed: %v", err)
+		log.Printf("PrimeVideo check request failed: %T", err)
 		result.Status = CheckStatusFail
 		result.Region = ""
 		return result

@@ -9,7 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -69,8 +70,11 @@ func TestGetProxyIPRejectsNilClient(t *testing.T) {
 }
 
 func TestGetProxyIPServiceFailuresAreDebugOnly(t *testing.T) {
-	events := log.Subscribe()
-	defer log.UnSubscribe(events)
+	oldHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	defer log.StandardLogger().ReplaceHooks(oldHooks)
+	events := test.NewGlobal()
+	defer log.SetLevel(log.GetLevel())
+	log.SetLevel(log.DebugLevel)
 	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("unreachable")
 	})}
@@ -84,13 +88,9 @@ func TestGetProxyIPServiceFailuresAreDebugOnly(t *testing.T) {
 	result, err := GetProxyIPWithContext(context.Background(), client)
 	require.Error(t, err)
 	assert.Nil(t, result)
-	for range ipServices {
-		select {
-		case event := <-events:
-			assert.Equal(t, log.DEBUG, event.LogLevel)
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for IP service failure log")
-		}
+	require.Len(t, events.AllEntries(), len(ipServices))
+	for _, event := range events.AllEntries() {
+		assert.Equal(t, log.DebugLevel, event.Level)
 	}
 }
 

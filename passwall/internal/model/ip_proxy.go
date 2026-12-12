@@ -13,28 +13,39 @@ import (
 )
 
 type IPProxy struct {
+	KnownUnlock map[string]bool
 	IP          string
 	IPV4        string
 	IPV6        string
 	ProxyClient *http.Client
+	adapter     constant.Proxy
 }
 
 func NewIPProxy(proxy *Proxy) *IPProxy {
-	proxyClient := GetClashProxyClient(proxy, 5*time.Second)
+	proxyClient, clashProxy := newProxyClient(proxy, 5*time.Second)
 	return &IPProxy{
-		ProxyClient: proxyClient,
+		ProxyClient: proxyClient, adapter: clashProxy,
 	}
 }
 
-func GetClashProxyClient(proxyConfig *Proxy, timeout time.Duration) *http.Client {
+func (p *IPProxy) Close() {
+	if p.ProxyClient != nil {
+		p.ProxyClient.CloseIdleConnections()
+	}
+	if p.adapter != nil {
+		_ = p.adapter.Close()
+	}
+}
+
+func newProxyClient(proxyConfig *Proxy, timeout time.Duration) (*http.Client, constant.Proxy) {
 	// Config 转 map
 	var configMap map[string]any
 	if err := json.Unmarshal([]byte(proxyConfig.Config), &configMap); err != nil {
-		return nil
+		return nil, nil
 	}
 	clashProxy, err := adapter.ParseProxy(configMap)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	return &http.Client{
 		Timeout: timeout,
@@ -54,5 +65,5 @@ func GetClashProxyClient(proxyConfig *Proxy, timeout time.Duration) *http.Client
 				})
 			},
 		},
-	}
+	}, clashProxy
 }

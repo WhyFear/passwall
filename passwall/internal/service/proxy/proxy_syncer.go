@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -11,7 +12,7 @@ import (
 	"passwall/internal/repository"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type proxySyncer struct {
@@ -21,12 +22,15 @@ type proxySyncer struct {
 	syncMu sync.Mutex
 }
 
+var errSubscriptionInput = errors.New("订阅输入错误")
+
 type proxySyncResult struct {
-	Parsed  int
-	Unique  int
-	Created int
-	Updated int
-	Skipped int
+	Rejected int
+	Parsed   int
+	Unique   int
+	Created  int
+	Updated  int
+	Skipped  int
 }
 
 func newProxySyncer(parserFactory parser.ParserFactory, proxyRepo repository.ProxyRepository) *proxySyncer {
@@ -42,19 +46,19 @@ func (s *proxySyncer) Sync(ctx context.Context, subscription *model.Subscription
 
 	subParser, err := s.parserFactory.GetParser(string(subscription.Type), content)
 	if err != nil {
-		log.Errorln("订阅[ID:%d]获取解析器失败，error type: %T", subscription.ID, err)
-		return nil, fmt.Errorf("获取解析器失败")
+		log.Errorf("订阅[ID:%d]获取解析器失败，error type: %T", subscription.ID, err)
+		return nil, fmt.Errorf("%w: 获取解析器失败", errSubscriptionInput)
 	}
 
-	newProxies, err := subParser.Parse(content)
+	newProxies, rejected, err := parser.ParseForStorage(subParser, content, subscription.ID)
 	if err != nil {
-		log.Errorln("订阅[ID:%d]解析失败，error type: %T", subscription.ID, err)
-		return nil, fmt.Errorf("解析订阅内容失败")
+		log.Errorf("订阅[ID:%d]解析失败，error type: %T", subscription.ID, err)
+		return nil, fmt.Errorf("%w: 解析订阅内容失败", errSubscriptionInput)
 	}
 
 	if len(newProxies) == 0 {
-		log.Errorln("未从订阅中解析出任何代理")
-		return nil, fmt.Errorf("未从订阅中解析出任何代理")
+		log.Errorf("未从订阅中解析出任何代理")
+		return nil, fmt.Errorf("%w: 未从订阅中解析出任何代理", errSubscriptionInput)
 	}
 
 	uniqueProxies := dedupeProxies(newProxies)
@@ -66,18 +70,19 @@ func (s *proxySyncer) Sync(ctx context.Context, subscription *model.Subscription
 	changes := append(toCreate, toUpdate...)
 	if len(changes) > 0 {
 		if err := s.proxyRepo.BatchCreate(changes); err != nil {
-			log.Errorln("订阅[ID:%d]批量同步代理失败，error type: %T", subscription.ID, err)
+			log.Errorf("订阅[ID:%d]批量同步代理失败，error type: %T", subscription.ID, err)
 			return nil, fmt.Errorf("批量同步代理失败")
 		}
-		log.Infoln("批量创建了 %d 个新代理，更新了 %d 个代理", len(toCreate), len(toUpdate))
+		log.Infof("批量创建了 %d 个新代理，更新了 %d 个代理", len(toCreate), len(toUpdate))
 	}
 
 	return &proxySyncResult{
-		Parsed:  len(newProxies),
-		Unique:  len(uniqueProxies),
-		Created: len(toCreate),
-		Updated: len(toUpdate),
-		Skipped: skipped,
+		Parsed:   len(newProxies),
+		Rejected: rejected,
+		Unique:   len(uniqueProxies),
+		Created:  len(toCreate),
+		Updated:  len(toUpdate),
+		Skipped:  skipped,
 	}, nil
 }
 
@@ -95,7 +100,7 @@ func (s *proxySyncer) planProxyChanges(ctx context.Context, subscriptionID uint,
 
 		oldProxy, err := s.proxyRepo.FindByDomainPortPassword(newProxy.Domain, newProxy.Port, newProxy.Password)
 		if err != nil {
-			log.Errorln("订阅[ID:%d]查找代理失败，error type: %T", subscriptionID, err)
+			log.Errorf("订阅[ID:%d]查找代理失败，error type: %T", subscriptionID, err)
 			return nil, nil, skipped, fmt.Errorf("查找代理失败")
 		}
 
@@ -129,7 +134,7 @@ func dedupeProxies(proxies []*model.Proxy) []*model.Proxy {
 	for _, proxy := range proxies {
 		key := proxy.DedupKey()
 		if exist[key] {
-			log.Infoln("跳过重复的代理节点")
+			log.Infof("跳过重复的代理节点")
 			continue
 		}
 		exist[key] = true

@@ -15,7 +15,7 @@ import (
 	"passwall/internal/repository"
 
 	"github.com/gorilla/websocket"
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type Connections struct {
@@ -179,7 +179,7 @@ func (s *StatisticsService) stopLocked() error {
 	done := generation.finalFlushDone
 	generation.mu.Unlock()
 	if !done {
-		log.Infoln("Statistics service stopping, performing final traffic flush...")
+		log.Infof("Statistics service stopping, performing final traffic flush...")
 		if err := s.flushTrafficToDB(generation); err != nil {
 			return fmt.Errorf("final traffic flush: %w", err)
 		}
@@ -205,14 +205,14 @@ func (s *StatisticsService) dialClient(ctx context.Context, clientIndex int, cli
 				_ = conn.Close()
 				return nil, ctx.Err()
 			}
-			log.Infoln("WebSocket connection established for client %d", clientIndex)
+			log.Infof("WebSocket connection established for client %d", clientIndex)
 			return conn, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if attempt == attempts {
-			log.Errorln("WebSocket connection failed for client %d after %d attempts (error type %T)", clientIndex, attempts, dialErr)
+			log.Errorf("WebSocket connection failed for client %d after %d attempts (error type %T)", clientIndex, attempts, dialErr)
 			return nil, fmt.Errorf("connect client %d after %d attempts", clientIndex, attempts)
 		}
 
@@ -220,7 +220,7 @@ func (s *StatisticsService) dialClient(ctx context.Context, clientIndex int, cli
 		if interval > s.maxRetryInterval {
 			interval = s.maxRetryInterval
 		}
-		log.Errorln("WebSocket connection failed for client %d, retrying in %v (attempt %d/%d, error type %T)",
+		log.Errorf("WebSocket connection failed for client %d, retrying in %v (attempt %d/%d, error type %T)",
 			clientIndex, interval, attempt, attempts, dialErr)
 		timer := time.NewTimer(interval)
 		select {
@@ -264,12 +264,12 @@ func (s *StatisticsService) runClient(generation *trafficGeneration, clientIndex
 		if generation.ctx.Err() != nil {
 			return
 		}
-		log.Errorln("WebSocket read error for client %d: %v", clientIndex, err)
+		log.Errorf("WebSocket read error for client %d: %T", clientIndex, err)
 
 		conn, err = s.dialClient(generation.ctx, clientIndex, client, s.maxRetries)
 		if err != nil {
 			if generation.ctx.Err() == nil {
-				log.Errorln("WebSocket reconnect failed for client %d: %v", clientIndex, err)
+				log.Errorf("WebSocket reconnect failed for client %d: %T", clientIndex, err)
 			}
 			return
 		}
@@ -286,7 +286,7 @@ func (s *StatisticsService) readMessages(generation *trafficGeneration, clientIn
 
 		var data Connections
 		if err := json.Unmarshal(message, &data); err != nil {
-			log.Errorln("Invalid connections payload for client %d: %v", clientIndex, err)
+			log.Errorf("Invalid connections payload for client %d: %T", clientIndex, err)
 			continue
 		}
 		s.processTrafficDelta(generation, clientIndex, data)
@@ -393,7 +393,7 @@ func (s *StatisticsService) runPeriodicFlush(generation *trafficGeneration) {
 		select {
 		case <-ticker.C:
 			if err := s.flushTrafficToDB(generation); err != nil {
-				log.Errorln("Flush traffic failed: %v", err)
+				log.Errorf("Flush traffic failed: %T", err)
 			}
 		case <-generation.ctx.Done():
 			return

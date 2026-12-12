@@ -1,12 +1,15 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"passwall/config"
 	"passwall/internal/repository"
+	"passwall/internal/util"
 	"sync"
+	"time"
 )
 
 // Scheduler 定义调度器接口，打破循环依赖
@@ -69,6 +72,16 @@ var allowedConfigKeys = map[string]bool{
 	"default_sub": true,
 }
 
+type WebhookConfigError struct {
+	Job, Target int
+	Reason      string
+}
+
+func (e *WebhookConfigError) Error() string {
+	return fmt.Sprintf("job #%d webhook #%d: %s", e.Job, e.Target, e.Reason)
+}
+func (e *WebhookConfigError) Unwrap() error { return ErrInvalidConfig }
+
 var ErrInvalidConfig = errors.New("invalid configuration")
 
 func (s *configService) GetConfig() (*config.Config, error) {
@@ -125,6 +138,10 @@ func applyDBConfig(baseConfig *config.Config, dbConfigs map[string]string) error
 	if err := unmarshalDBConfig(dbConfigs, "clash_api", &baseConfig.ClashAPI); err != nil {
 		return err
 	}
+	if _, present := dbConfigs["cron_jobs"]; present {
+		// json.Unmarshal reuses slice elements, including fields omitted by a new job.
+		baseConfig.CronJobs = nil
+	}
 	if err := unmarshalDBConfig(dbConfigs, "cron_jobs", &baseConfig.CronJobs); err != nil {
 		return err
 	}
@@ -180,15 +197,6 @@ func (s *configService) UpdateConfig(updates map[string]interface{}) error {
 			candidate.ClashAPI.Clients[i].Secret = ""
 		}
 	}
-	if _, updated := serializedUpdates["cron_jobs"]; updated {
-		for i := range candidate.CronJobs {
-			for j := range candidate.CronJobs[i].Webhook {
-				candidate.CronJobs[i].Webhook[j].URL = ""
-				candidate.CronJobs[i].Webhook[j].Header = ""
-				candidate.CronJobs[i].Webhook[j].Body = ""
-			}
-		}
-	}
 	if err := applyDBConfig(&candidate, serializedUpdates); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
@@ -198,9 +206,9 @@ func (s *configService) UpdateConfig(updates map[string]interface{}) error {
 	if candidate.Concurrent <= 0 {
 		return fmt.Errorf("%w: concurrent must be greater than zero", ErrInvalidConfig)
 	}
-	clientIndexes, hasClientIndexes := clashClientIndexes(serializedUpdates["clash_api"])
-	jobIndexes, hasJobIndexes := cronJobIndexes(serializedUpdates["cron_jobs"])
-	preserveConfigSecrets(&candidate, oldConfig, clientIndexes, hasClientIndexes, jobIndexes, hasJobIndexes)
+	if err := restoreSecretsAndCheckTargets(&candidate, oldConfig, serializedUpdates); err != nil {
+		return err
+	}
 	serialized, err := serializeUpdatedConfig(candidate, serializedUpdates)
 	if err != nil {
 		return err
@@ -265,10 +273,11 @@ func (s *configService) rollbackConfig(oldValues map[string]string, oldConfig *c
 	return applyErr
 }
 
-func preserveConfigSecrets(candidate *config.Config, old *config.Config, clientIndexes []int, hasClientIndexes bool, jobIndexes []cronJobIndex, hasJobIndexes bool) {
+func restoreSecretsAndCheckTargets(candidate, old *config.Config, updates map[string]string) error {
 	if candidate.Proxy.URL == "" {
 		candidate.Proxy.URL = old.Proxy.URL
 	}
+	clientIndexes, hasClientIndexes := clashClientIndexes(updates["clash_api"])
 	for i := range candidate.ClashAPI.Clients {
 		oldIndex := i
 		if hasClientIndexes {
@@ -289,48 +298,66 @@ func preserveConfigSecrets(candidate *config.Config, old *config.Config, clientI
 			client.Secret = oldClient.Secret
 		}
 	}
-	oldJobs := make(map[string]config.CronJob, len(old.CronJobs))
-	for _, job := range old.CronJobs {
-		oldJobs[job.Name] = job
+	jobs, updated := updates["cron_jobs"]
+	if !updated {
+		return nil
 	}
-	for i := range candidate.CronJobs {
-		oldJob, ok := oldJobs[candidate.CronJobs[i].Name]
+	jobIndexes, hasJobIndexes := cronJobIndexes(jobs)
+	client := util.NewWebhookClient(candidate.WebhookPrivateTargets...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	oldJobs := make(map[string]int, len(old.CronJobs))
+	for i, job := range old.CronJobs {
+		oldJobs[job.Name] = i
+	}
+	seen := make(map[[2]int]bool)
+	for i, job := range candidate.CronJobs {
+		oldIndex, exists := oldJobs[job.Name]
 		if hasJobIndexes {
-			ok = i < len(jobIndexes) && jobIndexes[i].existingIndex >= 0 && jobIndexes[i].existingIndex < len(old.CronJobs)
-			if ok {
-				oldJob = old.CronJobs[jobIndexes[i].existingIndex]
-			}
+			oldIndex = jobIndexes[i].existingIndex
+			exists = oldIndex >= 0 && oldIndex < len(old.CronJobs)
 		}
-		if !ok {
-			continue
+		var hooks []config.WebhookConfig
+		if exists {
+			hooks = old.CronJobs[oldIndex].Webhook
 		}
-		oldWebhooks := make(map[string]config.WebhookConfig, len(oldJob.Webhook))
-		for _, webhook := range oldJob.Webhook {
-			oldWebhooks[webhook.Name] = webhook
+		byName := make(map[string]int, len(hooks))
+		for j, hook := range hooks {
+			byName[hook.Name] = j
 		}
-		for j := range candidate.CronJobs[i].Webhook {
-			webhook := &candidate.CronJobs[i].Webhook[j]
-			oldWebhook, ok := oldWebhooks[webhook.Name]
+		for j := range job.Webhook {
+			webhook := &job.Webhook[j]
+			index, found := byName[webhook.Name]
 			if hasJobIndexes && jobIndexes[i].hasWebhookIndexes {
-				ok = j < len(jobIndexes[i].webhookIndexes) && jobIndexes[i].webhookIndexes[j] >= 0 && jobIndexes[i].webhookIndexes[j] < len(oldJob.Webhook)
-				if ok {
-					oldWebhook = oldJob.Webhook[jobIndexes[i].webhookIndexes[j]]
+				index = jobIndexes[i].webhookIndexes[j]
+				found = index >= 0 && index < len(hooks)
+			}
+			if found {
+				previous := hooks[index]
+				key := [2]int{oldIndex, index}
+				duplicate := seen[key]
+				seen[key] = true
+				if webhook.URL == "" {
+					webhook.URL = previous.URL
+				}
+				if webhook.URL == previous.URL {
+					if webhook.Header == "" {
+						webhook.Header = previous.Header
+					}
+					if webhook.Body == "" {
+						webhook.Body = previous.Body
+					}
+					if !duplicate && webhook.Method == previous.Method && webhook.Header == previous.Header && webhook.Body == previous.Body {
+						continue
+					}
 				}
 			}
-			if !ok {
-				continue
-			}
-			if webhook.URL == "" {
-				webhook.URL = oldWebhook.URL
-			}
-			if webhook.Header == "" && webhook.URL == oldWebhook.URL {
-				webhook.Header = oldWebhook.Header
-			}
-			if webhook.Body == "" && webhook.URL == oldWebhook.URL {
-				webhook.Body = oldWebhook.Body
+			if stage := client.Validate(ctx, *webhook); stage != "" {
+				return &WebhookConfigError{Job: i + 1, Target: j + 1, Reason: stage}
 			}
 		}
 	}
+	return nil
 }
 
 type cronJobIndex struct {

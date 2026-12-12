@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type NetflixUnlockCheck struct {
@@ -22,7 +22,7 @@ func (n *NetflixUnlockCheck) Check(ctx context.Context, ipProxy *model.IPProxy) 
 		return canceledCheckResult(Netflix)
 	}
 	if ipProxy == nil || ipProxy.ProxyClient == nil {
-		log.Errorln("NetflixUnlockCheck IPCheck error: ipProxy is nil")
+		log.Errorf("NetflixUnlockCheck IPCheck error: ipProxy is nil")
 		return &CheckResult{
 			APPName: Netflix,
 			Status:  CheckStatusFail,
@@ -36,13 +36,13 @@ func (n *NetflixUnlockCheck) Check(ctx context.Context, ipProxy *model.IPProxy) 
 	// 检查第一个Netflix视频
 	result1, err := util.GetUrlWithHeadersContext(ctx, ipProxy.ProxyClient, "https://www.netflix.com/title/81280792", headers)
 	if err != nil {
-		log.Infoln("NetflixUnlockCheck GetUrlWithHeaders error: %v", err)
+		log.Infof("NetflixUnlockCheck GetUrlWithHeaders error: %T", err)
 	}
 
 	// 检查第二个Netflix视频
 	result2, err := util.GetUrlWithHeadersContext(ctx, ipProxy.ProxyClient, "https://www.netflix.com/title/70143836", headers)
 	if err != nil {
-		log.Infoln("NetflixUnlockCheck GetUrlWithHeaders error: %v", err)
+		log.Infof("NetflixUnlockCheck GetUrlWithHeaders error: %T", err)
 	}
 
 	// 如果两个请求都失败

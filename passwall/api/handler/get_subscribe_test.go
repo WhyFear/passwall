@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -373,6 +374,7 @@ func (f *fakeSubscribeShareConfigService) GetEnabledBySlug(slug string) (*model.
 }
 
 type fakeSubscribeProxyService struct {
+	mu sync.Mutex
 	proxy.ProxyService
 	proxies   []*model.Proxy
 	proxyByID *model.Proxy
@@ -398,6 +400,8 @@ func (f *fakeSubscribeProxyService) GetProxiesByFilters(filters *repository.Node
 	if f.err != nil {
 		return nil, 0, f.err
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.filters = filters
 	f.sort = sort
 	f.sortOrder = sortOrder

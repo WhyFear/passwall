@@ -119,9 +119,51 @@ func TestClashParserSkipsMalformedNodesWithoutPanicking(t *testing.T) {
   - {name: wrong-h2, server: 127.0.0.3, port: 443, type: trojan, password: secret, h2-opts: invalid}
 `)
 
-	proxies, err := NewClashParser().Parse(content)
+	proxies, rejected, err := ParseForStorage(NewClashParser(), content, 42)
 
 	require.NoError(t, err)
+	require.Equal(t, 3, rejected)
 	require.Len(t, proxies, 1)
 	assert.Equal(t, "valid", proxies[0].Name)
+}
+
+func TestClashParserIsolatesMalformedItemsWithAutoDetection(t *testing.T) {
+	factory := NewParserFactory()
+	factory.RegisterParser("clash", NewClashParser())
+	factory.RegisterParser("share_url", NewShareURLParser())
+	const good = "  - {name: valid, type: trojan, server: ok.test, port: 443, password: 'real�value'}\n"
+	for _, bad := range []string{
+		"  - malformed\n",
+		"  - null\n",
+		"  - {name: a, type: trojan, server: bad.test, port: 443, password: !!binary /w==}\n",
+		"  - {name: a, type: tuic, server: bad.test, port: 443, token: \"ab\x00cd\"}\n",
+		"  - name: a\n    type: trojan\n    server: bad.test\n    port: 443\n    password: \"ab\xffcd\"\n",
+		"  - {name: a, type: trojan, server: bad.test, port: 443, nested: [a, {key: \"ab\xffcd\"}]}\n",
+	} {
+		content := []byte("proxies:\n" + bad + good)
+		require.False(t, NewShareURLParser().CanParse(content))
+		for _, mode := range []string{"auto", "clash"} {
+			p, err := factory.GetParser(mode, content)
+			require.NoError(t, err)
+			require.IsType(t, &ClashParser{}, p)
+			nodes, rejected, err := ParseForStorage(p, content, 103)
+			require.NoError(t, err)
+			require.Len(t, nodes, 1)
+			require.Equal(t, 1, rejected)
+			require.Equal(t, "real�value", nodes[0].Password)
+		}
+	}
+}
+
+func TestClashParserAcceptsUTF16YAML(t *testing.T) {
+	content := []byte{0xff, 0xfe}
+	for _, b := range []byte("proxies: [{name: ok, type: trojan, server: ok.test, port: 443, password: abc}]") {
+		content = append(content, b, 0)
+	}
+	p := NewClashParser()
+	require.True(t, p.CanParse(content))
+	nodes, err := p.Parse(content)
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	require.Equal(t, "abc", nodes[0].Password)
 }

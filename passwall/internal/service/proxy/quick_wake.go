@@ -10,7 +10,7 @@ import (
 	"passwall/internal/repository"
 	"passwall/internal/service/task"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -56,7 +56,7 @@ func (s *quickWakeService) WakeBannedProxies(ctx context.Context, request QuickW
 		return fmt.Errorf("查询待唤醒节点失败: %w", err)
 	}
 	if len(proxies) == 0 {
-		log.Infoln("没有找到需要快速唤醒的节点")
+		log.Infof("没有找到需要快速唤醒的节点")
 		return nil
 	}
 
@@ -88,11 +88,11 @@ func (s *quickWakeService) runWake(taskRun *task.TaskRun, proxies []*model.Proxy
 	var finishMessage string
 	defer func() {
 		if r := recover(); r != nil {
-			finishMessage = fmt.Sprintf("快速唤醒任务发生panic: %v", r)
-			log.Errorln("%s", finishMessage)
+			finishMessage = fmt.Sprintf("快速唤醒任务发生panic: %T", r)
+			log.Errorf("%s", finishMessage)
 		}
 		taskRun.FinishWithContextMessage(finishMessage)
-		log.Infoln("快速唤醒任务执行完毕")
+		log.Infof("快速唤醒任务执行完毕")
 	}()
 
 	taskCtx := taskRun.Context()
@@ -101,7 +101,7 @@ func (s *quickWakeService) runWake(taskRun *task.TaskRun, proxies []*model.Proxy
 
 	for _, proxy := range proxies {
 		if taskCtx.Err() != nil || groupCtx.Err() != nil {
-			log.Infoln("快速唤醒任务已被取消，停止处理剩余节点")
+			log.Infof("快速唤醒任务已被取消，停止处理剩余节点")
 			break
 		}
 
@@ -114,7 +114,7 @@ func (s *quickWakeService) runWake(taskRun *task.TaskRun, proxies []*model.Proxy
 			if s.isProxyAwake(taskCtx, p) && p.Status == model.ProxyStatusBanned {
 				p.Status = model.ProxyStatusPending
 				if err := s.proxyRepo.UpdateProxyStatus(p); err != nil {
-					log.Errorln("更新快速唤醒节点状态失败[代理ID:%d]: %v", p.ID, err)
+					log.Errorf("更新快速唤醒节点状态失败[代理ID:%d]: %T", p.ID, err)
 				}
 			}
 			return nil
@@ -131,28 +131,28 @@ func (s *quickWakeService) runWake(taskRun *task.TaskRun, proxies []*model.Proxy
 	case <-taskCtx.Done():
 		if errors.Is(taskCtx.Err(), context.Canceled) {
 			finishMessage = task.TaskCanceledMessage
-			log.Infoln("快速唤醒任务已被取消，等待正在进行的探测完成")
+			log.Infof("快速唤醒任务已被取消，等待正在进行的探测完成")
 		} else {
 			finishMessage = task.TaskTerminatedMessage
 		}
 		<-waitCh
 	case <-waitCh:
-		log.Infoln("快速唤醒任务全部探测完成")
+		log.Infof("快速唤醒任务全部探测完成")
 	}
 }
 
 func (s *quickWakeService) isProxyAwake(ctx context.Context, proxy *model.Proxy) bool {
 	tester, err := s.speedTesterFactory.GetSpeedTester(proxy.Type)
 	if err != nil || tester == nil {
-		log.Warnln("获取延迟探测器失败[代理ID:%d]: %v", proxy.ID, err)
+		log.Warnf("获取延迟探测器失败[代理ID:%d]: %T", proxy.ID, err)
 		return false
 	}
 	result, err := tester.TestLatency(ctx, proxy)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			log.Infoln("快速唤醒探测已取消[代理ID:%d]", proxy.ID)
+			log.Infof("快速唤醒探测已取消[代理ID:%d]", proxy.ID)
 		} else {
-			log.Warnln("快速唤醒探测失败[代理ID:%d]: %v", proxy.ID, err)
+			log.Warnf("快速唤醒探测失败[代理ID:%d]: %T", proxy.ID, err)
 		}
 		return false
 	}

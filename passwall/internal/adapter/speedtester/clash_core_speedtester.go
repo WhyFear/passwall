@@ -10,13 +10,20 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"passwall/internal/model"
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"golang.org/x/sync/errgroup"
+)
+
+var (
+	ErrUnsupported   = errors.New("local build does not support this proxy")
+	ErrInvalidConfig = errors.New("invalid proxy configuration")
 )
 
 const (
@@ -45,6 +52,7 @@ func (t *ClashCoreSpeedTester) Test(ctx context.Context, proxy *model.Proxy) (*m
 		return nil, err
 	}
 
+	defer clashProxy.Close()
 	latency, packetLoss, err := testLatency(ctx, clashProxy, serverURL, defaultSpeedTestMaxLatency)
 	if err != nil {
 		return nil, err
@@ -79,6 +87,7 @@ func (t *ClashCoreSpeedTester) TestLatency(ctx context.Context, proxy *model.Pro
 		return nil, err
 	}
 
+	defer clashProxy.Close()
 	latency, packetLoss, err := testLatency(ctx, clashProxy, serverURL, defaultSpeedTestMaxLatency)
 	if err != nil {
 		return nil, err
@@ -99,19 +108,27 @@ func (t *ClashCoreSpeedTester) buildProxy(proxy *model.Proxy) (constant.Proxy, s
 	// 检查是否支持此代理类型
 	supported := t.checkTesterSupport(proxy)
 	if !supported {
-		return nil, "", errors.New("unsupported proxy type: " + string(proxy.Type))
+		return nil, "", ErrUnsupported
 	}
 
 	// 解析配置
 	var config map[string]interface{}
 	if err := json.Unmarshal([]byte(proxy.Config), &config); err != nil {
-		return nil, "", errors.New("failed to parse proxy config: " + err.Error())
+		return nil, "", fmt.Errorf("failed to parse proxy config: %w", ErrInvalidConfig)
+	}
+
+	if !features.WithGVisor && proxy.Type == model.ProxyTypeWireGuard {
+		stack, _ := config["ip-stack"].(map[string]any)
+		mode, _ := stack["mode"].(string)
+		if strings.EqualFold(mode, "gvisor") {
+			return nil, "", fmt.Errorf("%w: gVisor", ErrUnsupported)
+		}
 	}
 
 	// 创建代理
 	clashProxy, err := adapter.ParseProxy(config)
 	if err != nil {
-		return nil, "", fmt.Errorf("proxy %w", err)
+		return nil, "", ErrInvalidConfig
 	}
 
 	serverURL := t.serverURL
@@ -127,6 +144,7 @@ func testLatency(ctx context.Context, proxy constant.Proxy, serverURL string, ti
 		ctx = context.Background()
 	}
 	client := createSpeedTestClient(proxy, timeout)
+	defer client.CloseIdleConnections()
 	latencies := make([]time.Duration, 0, 6)
 	failedPings := 0
 
@@ -232,6 +250,7 @@ type transferResult struct {
 
 func testDownload(ctx context.Context, proxy constant.Proxy, serverURL string, size int, timeout time.Duration) (transferResult, error) {
 	client := createSpeedTestClient(proxy, timeout)
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/__down?bytes=%d", serverURL, size), nil)
 	if err != nil {
 		return transferResult{}, err
@@ -256,6 +275,7 @@ func testDownload(ctx context.Context, proxy constant.Proxy, serverURL string, s
 
 func testUpload(ctx context.Context, proxy constant.Proxy, serverURL string, size int, timeout time.Duration) (transferResult, error) {
 	client := createSpeedTestClient(proxy, timeout)
+	defer client.CloseIdleConnections()
 	body := bytes.NewReader(make([]byte, size))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/__up", serverURL), body)
 	if err != nil {

@@ -10,7 +10,7 @@ import (
 	"passwall/internal/service/task"
 	"passwall/internal/util"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type downloadSubscriptionFunc func(context.Context, string, *util.DownloadOptions) ([]byte, error)
@@ -48,14 +48,14 @@ func (r *subscriptionRefresher) RefreshAsync(ctx context.Context, subscription *
 			if ctx.Err() != nil {
 				return
 			}
-			log.Errorln("刷新订阅[ID:%d]失败，error type: %T", subscription.ID, err)
+			log.Errorf("刷新订阅[ID:%d]失败，error type: %T", subscription.ID, err)
 		}
 	}()
 }
 
 func (r *subscriptionRefresher) RefreshMany(ctx context.Context, subscriptions []*model.Subscription, options *util.DownloadOptions, async bool) {
 	if len(subscriptions) == 0 {
-		log.Infoln("没有找到订阅配置")
+		log.Infof("没有找到订阅配置")
 		return
 	}
 
@@ -69,7 +69,7 @@ func (r *subscriptionRefresher) RefreshMany(ctx context.Context, subscriptions [
 		},
 	})
 	if !started {
-		log.Infoln("全量订阅刷新任务已在运行或存在冲突，本次跳过")
+		log.Infof("全量订阅刷新任务已在运行或存在冲突，本次跳过")
 		return
 	}
 
@@ -91,7 +91,7 @@ func (r *subscriptionRefresher) refreshMany(ctx context.Context, taskRun *task.T
 	defer func() {
 		if recoverValue := recover(); recoverValue != nil {
 			finishMessage = "刷新订阅任务发生panic"
-			log.Errorln("刷新订阅任务发生panic，error type: %T", recoverValue)
+			log.Errorf("刷新订阅任务发生panic，error type: %T", recoverValue)
 			shouldTriggerPendingTest = false
 		}
 		taskRun.FinishWithContextMessage(finishMessage)
@@ -112,7 +112,7 @@ subscriptionLoop:
 		case <-ctx.Done():
 			if !stoppedByContext {
 				stoppedByContext = true
-				log.Infoln("任务已被取消，停止处理剩余订阅")
+				log.Infof("任务已被取消，停止处理剩余订阅")
 			}
 			break subscriptionLoop
 		default:
@@ -125,7 +125,7 @@ subscriptionLoop:
 				lastError = ctx.Err()
 				break subscriptionLoop
 			}
-			log.Errorln("刷新订阅[ID:%d]失败，error type: %T", subscription.ID, err)
+			log.Errorf("刷新订阅[ID:%d]失败，error type: %T", subscription.ID, err)
 			lastError = err
 		}
 		if triggerPendingTest {
@@ -143,7 +143,7 @@ subscriptionLoop:
 		finishMessage = "部分订阅刷新失败"
 	}
 
-	log.Infoln("所有订阅刷新完成, 共处理 %d 个订阅, 完成 %d 个, 是否有错误: %t", jobsTotal, jobsDone, lastError != nil)
+	log.Infof("所有订阅刷新完成, 共处理 %d 个订阅, 完成 %d 个, 是否有错误: %t", jobsTotal, jobsDone, lastError != nil)
 }
 
 func (r *subscriptionRefresher) RefreshOne(ctx context.Context, subscription *model.Subscription, options *util.DownloadOptions) (retErr error) {
@@ -158,7 +158,7 @@ func (r *subscriptionRefresher) RefreshOne(ctx context.Context, subscription *mo
 		},
 	})
 	if !started {
-		log.Infoln("订阅[ID:%d]正在刷新中，本次跳过", subscription.ID)
+		log.Infof("订阅[ID:%d]正在刷新中，本次跳过", subscription.ID)
 		return fmt.Errorf("订阅[ID:%d]正在刷新或存在冲突任务", subscription.ID)
 	}
 	taskCtx := taskRun.Context()
@@ -167,7 +167,7 @@ func (r *subscriptionRefresher) RefreshOne(ctx context.Context, subscription *mo
 	defer func() {
 		if recoverValue := recover(); recoverValue != nil {
 			retErr = fmt.Errorf("刷新订阅发生panic")
-			log.Errorln("刷新订阅[ID:%d]发生panic，error type: %T", subscription.ID, recoverValue)
+			log.Errorf("刷新订阅[ID:%d]发生panic，error type: %T", subscription.ID, recoverValue)
 			taskRun.Finish(retErr.Error())
 			return
 		}
@@ -198,19 +198,19 @@ func (r *subscriptionRefresher) refreshOneWithContext(ctx context.Context, subsc
 		return false, nil
 	}
 
-	log.Infoln("开始刷新订阅[ID:%d]", subscription.ID)
+	log.Infof("开始刷新订阅[ID:%d]", subscription.ID)
 	if subscription.URL == "" {
 		err = fmt.Errorf("订阅为空")
 		return false, err
 	}
 	if !strings.HasPrefix(subscription.URL, "http") {
-		log.Infoln("非下载链接，无需刷新")
+		log.Infof("非下载链接，无需刷新")
 		return false, nil
 	}
 
 	downloadOptions := buildDownloadOptions(options)
 	if downloadOptions.ProxyURL != "" {
-		log.Infoln("订阅[ID:%d]使用代理下载", subscription.ID)
+		log.Infof("订阅[ID:%d]使用代理下载", subscription.ID)
 	}
 
 	var content []byte
@@ -219,7 +219,7 @@ func (r *subscriptionRefresher) refreshOneWithContext(ctx context.Context, subsc
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		log.Errorln("订阅[ID:%d]下载失败，error type: %T", subscription.ID, err)
+		log.Errorf("订阅[ID:%d]下载失败，error type: %T", subscription.ID, err)
 		_ = markSubscriptionInvalid(r.subscriptionRepo, subscription)
 		return false, fmt.Errorf("下载订阅内容失败")
 	}
@@ -230,32 +230,24 @@ func (r *subscriptionRefresher) refreshOneWithContext(ctx context.Context, subsc
 	}
 
 	result, err := r.proxySyncer.Sync(ctx, subscription, content)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		log.Errorln("订阅[ID:%d]解析失败，error type: %T", subscription.ID, err)
-		_ = markSubscriptionInvalid(r.subscriptionRepo, subscription)
-		return false, fmt.Errorf("解析订阅内容失败")
+	if ctx.Err() != nil {
+		return false, ctx.Err()
 	}
-	if deleted, err := r.subscriptionDeleted(subscription.ID); err != nil {
-		return false, err
+	if deleted, checkErr := r.subscriptionDeleted(subscription.ID); checkErr != nil {
+		return false, checkErr
 	} else if deleted {
 		return false, nil
 	}
-
-	if err = markSubscriptionOK(r.subscriptionRepo, subscription, content); err != nil {
+	if err := finishSubscriptionSync(r.subscriptionRepo, subscription, content, result, err); err != nil {
 		return false, err
 	}
-	logProxySyncResult(subscription, result)
-
 	return true, nil
 }
 
 func (r *subscriptionRefresher) subscriptionDeleted(id uint) (bool, error) {
 	subscription, err := r.subscriptionRepo.FindByID(id)
 	if err != nil {
-		log.Errorln("检查订阅[ID:%d]状态失败，error type: %T", id, err)
+		log.Errorf("检查订阅[ID:%d]状态失败，error type: %T", id, err)
 		return false, fmt.Errorf("检查订阅状态失败")
 	}
 	return subscription == nil || subscription.Status == model.SubscriptionStatusDeleted, nil
@@ -287,7 +279,7 @@ func (r *subscriptionRefresher) triggerPendingProxyTest(ctx context.Context) {
 		return
 	}
 
-	log.Infoln("开始自动测试新获取的代理节点...")
+	log.Infof("开始自动测试新获取的代理节点...")
 	concurrent := 5
 	if cfg, err := r.configProvider.GetConfig(); err == nil && cfg.Concurrent > 0 {
 		concurrent = cfg.Concurrent
@@ -301,7 +293,7 @@ func (r *subscriptionRefresher) triggerPendingProxyTest(ctx context.Context) {
 	}
 	go func() {
 		if err := r.proxyTester.TestProxies(ctx, testReq, false); err != nil {
-			log.Errorln("自动测试代理失败: %v", err)
+			log.Errorf("自动测试代理失败: %T", err)
 		}
 	}()
 }

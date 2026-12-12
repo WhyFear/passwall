@@ -55,7 +55,7 @@ type UnlockCheck interface {
 type UnlockCheckFactory interface {
 	RegisterUnlockChecker(detectorName application, checker UnlockCheck)
 	GetUnlockChecker(detectorName application) (UnlockCheck, error)
-	GetAllUnlockCheckers() []UnlockCheck
+	GetAllUnlockCheckers(known map[string]bool) []UnlockCheck
 }
 
 func canceledCheckResult(app application) *CheckResult {

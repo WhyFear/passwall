@@ -74,7 +74,7 @@ func TestProxyServiceBanProxyReturnsConflictWhenProxyWriteTaskIsActive(t *testin
 	require.True(t, started)
 	service := NewProxyService(&capturingProxyRepository{}, nil, taskManager)
 
-	err := service.BanProxy(context.Background(), BanProxyReq{})
+	_, err := service.BanProxy(context.Background(), BanProxyReq{})
 
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, task.ErrTaskConflict), "expected ErrTaskConflict, got: %v", err)
@@ -103,8 +103,8 @@ func TestSpeedTestMeetsAllEnabledAutoBanThresholds(t *testing.T) {
 		Ping:          101,
 	}, req))
 	assert.False(t, speedTestMeetsThresholds(&model.SpeedTestHistory{}, BanProxyReq{}))
-	assert.False(t, successRateBelowThreshold(1, 2, 50))
-	assert.True(t, successRateBelowThreshold(1, 2, 50.1))
+	assert.True(t, successRateAtOrBelowThreshold(1, 2, 50))
+	assert.True(t, successRateAtOrBelowThreshold(1, 2, 50.1))
 }
 
 type capturingProxyRepository struct {
@@ -117,4 +117,85 @@ type capturingProxyRepository struct {
 func (r *capturingProxyRepository) FindPage(query repository.PageQuery) (*repository.PageResult, error) {
 	r.query = query
 	return r.result, r.err
+}
+
+type banNodes struct {
+	*fakeTesterProxyRepo
+	ids []uint
+	err error
+}
+
+func (r *banNodes) BatchUpdateProxyStatus(ctx context.Context, ids []uint, status model.ProxyStatus) (int64, error) {
+	r.ids = ids
+	if r.err != nil {
+		return 0, r.err
+	}
+	return int64(len(ids)), nil
+}
+
+func (r *banNodes) UpdateProxyStatus(p *model.Proxy) error {
+	r.ids = append(r.ids, p.ID)
+	return r.err
+}
+
+type banHistory struct {
+	repository.SpeedTestHistoryRepository
+	err error
+}
+
+func (h *banHistory) FindByProxyID(id uint, page repository.PageQuery) (repository.SpeedTestHistoryPageResult, error) {
+	if page.Page != 1 || page.PageSize != 5 {
+		return repository.SpeedTestHistoryPageResult{}, errors.New("unexpected history window")
+	}
+	result := repository.SpeedTestHistoryPageResult{}
+	for i := 0; i < 5; i++ {
+		if id == 3 && i == 4 {
+			break
+		}
+		row := &model.SpeedTestHistory{}
+		if id == 2 && i == 0 {
+			row.DownloadSpeed = 1
+		}
+		result.Items = append(result.Items, row)
+	}
+	return result, h.err
+}
+
+func TestBanProxyAppliesInclusiveThresholdToExistingHistory(t *testing.T) {
+	for _, tt := range []struct {
+		threshold float64
+		ids       []uint
+	}{
+		{0, []uint{1}}, {19.9, []uint{1}}, {20, []uint{1, 2}}, {100, []uint{1, 2}},
+	} {
+		nodes := &banNodes{fakeTesterProxyRepo: &fakeTesterProxyRepo{proxies: []*model.Proxy{{ID: 1}, {ID: 2}, {ID: 3}}}}
+		svc := NewProxyService(nodes, &banHistory{}, task.NewTaskManager())
+		count, err := svc.BanProxy(context.Background(), BanProxyReq{SuccessRateThreshold: tt.threshold})
+		require.NoError(t, err)
+		require.EqualValues(t, len(tt.ids), count)
+		require.Equal(t, tt.ids, nodes.ids)
+	}
+	require.True(t, successRateAtOrBelowThreshold(7, 100, 7))
+}
+
+func TestBanProxyErrorsAndManualSelection(t *testing.T) {
+	nodes := &banNodes{fakeTesterProxyRepo: &fakeTesterProxyRepo{proxies: []*model.Proxy{{ID: 1}, {ID: 2}}}}
+	hist := &banHistory{err: errors.New("read failed")}
+	svc := NewProxyService(nodes, hist, task.NewTaskManager())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := svc.BanProxy(ctx, BanProxyReq{})
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = svc.BanProxy(context.Background(), BanProxyReq{})
+	require.ErrorIs(t, err, hist.err)
+	require.Empty(t, nodes.ids)
+	n, err := svc.BanProxy(context.Background(), BanProxyReq{ID: 2})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+	require.Equal(t, []uint{2}, nodes.ids)
+	hist.err = nil
+	nodes.err = errors.New("write failed")
+	n, err = svc.BanProxy(context.Background(), BanProxyReq{})
+	require.ErrorIs(t, err, nodes.err)
+	require.Zero(t, n)
 }

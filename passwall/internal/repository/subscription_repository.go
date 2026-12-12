@@ -1,8 +1,8 @@
 package repository
 
 import (
+	"errors"
 	"passwall/internal/model"
-	"strings"
 
 	"gorm.io/gorm"
 )
@@ -111,23 +111,19 @@ func (r *GormSubscriptionRepository) FindAfterID(afterID uint, limit int) ([]*mo
 	return subscriptions, err
 }
 
-// sanitizeContent 处理内容，移除或替换空字节
-func sanitizeContent(content string) string {
-	// 替换所有空字节为空字符串
-	return strings.ReplaceAll(content, string([]byte{0x00}), "")
-}
-
 // Create 创建订阅
 func (r *GormSubscriptionRepository) Create(subscription *model.Subscription) error {
-	// 在保存前处理content内容
-	subscription.Content = sanitizeContent(subscription.Content)
+	if !model.ValidText(subscription.Content, subscription.URL) {
+		return errors.New("invalid subscription text")
+	}
 	return r.db.Create(subscription).Error
 }
 
 // Update 更新订阅
 func (r *GormSubscriptionRepository) Update(subscription *model.Subscription) error {
-	// 在保存前处理content内容
-	subscription.Content = sanitizeContent(subscription.Content)
+	if !model.ValidText(subscription.Content, subscription.URL) {
+		return errors.New("invalid subscription text")
+	}
 	return r.db.Save(subscription).Error
 }
 
@@ -140,8 +136,9 @@ func (r *GormSubscriptionRepository) UpdateStatus(subscription *model.Subscripti
 
 // UpdateStatusAndContent 更新订阅状态和内容
 func (r *GormSubscriptionRepository) UpdateStatusAndContent(subscription *model.Subscription) error {
-	// 在保存前处理content内容
-	subscription.Content = sanitizeContent(subscription.Content)
+	if !model.ValidText(subscription.Content, subscription.URL) {
+		return errors.New("invalid subscription text")
+	}
 	return r.db.Model(&model.Subscription{}).
 		Where("id = ? AND status != ?", subscription.ID, model.SubscriptionStatusDeleted).
 		Updates(map[string]interface{}{

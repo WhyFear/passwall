@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	"passwall/internal/model"
 
@@ -116,7 +117,7 @@ func TestProxyRepositoryFindIDsAfterUsesKeysetAndSkipsBanned(t *testing.T) {
 	}
 	require.NoError(t, repo.BatchCreate(proxies))
 
-	ids, err := repo.FindIDsAfter(proxies[0].ID, 1)
+	ids, err := repo.FindIDsAfter(proxies[0].ID, 1, time.Time{})
 
 	require.NoError(t, err)
 	assert.Equal(t, []uint{proxies[2].ID}, ids)
@@ -542,4 +543,23 @@ func seedUnlockInfo(t *testing.T, db *gorm.DB, ipAddressID uint, appName string,
 		AppName:       appName,
 		Status:        status,
 	}).Error)
+}
+
+func TestFindIDsAfterRestrictsDailyIPJobsToRecentOK(t *testing.T) {
+	repo := NewProxyRepository(newProxyRepositoryTestDB(t))
+	since := time.Now().Add(-24 * time.Hour)
+	old := since.Add(-time.Minute)
+	require.NoError(t, repo.BatchCreate([]*model.Proxy{
+		{Domain: "recent", Status: model.ProxyStatusOK, LatestTestTime: &since},
+		{Domain: "old", Status: model.ProxyStatusOK, LatestTestTime: &old},
+		{Domain: "unknown", Status: model.ProxyStatusOK},
+		{Domain: "failed", Status: model.ProxyStatusFailed, LatestTestTime: &since},
+		{Domain: "banned", Status: model.ProxyStatusBanned, LatestTestTime: &since},
+	}))
+	ids, err := repo.FindIDsAfter(0, 500, since)
+	require.NoError(t, err)
+	require.Equal(t, []uint{1}, ids)
+	ids, err = repo.FindIDsAfter(0, 500, time.Time{})
+	require.NoError(t, err)
+	require.Equal(t, []uint{1, 2, 3, 4}, ids)
 }

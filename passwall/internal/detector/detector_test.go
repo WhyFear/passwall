@@ -40,3 +40,10 @@ func TestDetectorManagerDetectAllReturnsCanceledContext(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, resp)
 }
+
+func TestDetectAllRetainsBaseOnSecondaryError(t *testing.T) {
+	manager := NewDetectorManager(config.Config{})
+	result, err := manager.DetectAll(context.Background(), &model.IPProxy{IPV4: "203.0.113.10"}, true, false)
+	assert.Error(t, err)
+	assert.Equal(t, "203.0.113.10", result.BaseInfo.IPV4)
+}

@@ -4,9 +4,10 @@ import (
 	"context"
 	"passwall/internal/model"
 
-	"sync"
+	"errors"
+	"slices"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -25,33 +26,37 @@ func (m *UnlockCheckManager) CheckByAll(ctx context.Context, ipProxy *model.IPPr
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	allCheckers := m.factory.GetAllUnlockCheckers()
+	if ipProxy == nil {
+		return nil, errors.New("missing IP proxy")
+	}
+	allCheckers := m.factory.GetAllUnlockCheckers(ipProxy.KnownUnlock)
 	results := make([]*CheckResult, len(allCheckers))
-	var mu sync.Mutex
 
-	g, ctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
 	for i, checker := range allCheckers {
 		idx := i
 		ch := checker
-		g.Go(func() error {
+		g.Go(func() (retErr error) {
 			defer func() {
 				if err := recover(); err != nil {
-					log.Errorln("batch check proxy ip failed, checker: %v, err: %v", ch, err)
+					retErr = errors.New("unlock checker panic")
+					log.Errorf("batch check proxy ip failed, checker: %T, err: %T", ch, err)
 				}
 			}()
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			result := ch.Check(ctx, ipProxy)
-			mu.Lock()
 			results[idx] = result
-			mu.Unlock()
+			if result == nil || result.Status == CheckStatusFail {
+				return errors.New("unlock check failed")
+			}
 			return nil
 		})
 	}
 
 	if err := g.Wait(); err != nil {
-		return results, err
+		return slices.DeleteFunc(results, func(r *CheckResult) bool { return r == nil }), err
 	}
 	return results, nil
 }

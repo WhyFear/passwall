@@ -14,8 +14,8 @@ import (
 	"passwall/internal/service/task"
 	"passwall/internal/util"
 
-	"github.com/metacubex/mihomo/log"
 	"github.com/robfig/cron/v3"
+	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 )
 
@@ -225,7 +225,7 @@ func (s *subscriptionManagerImpl) DeleteSubscription(id uint) error {
 		return err
 	}
 	if _, timedOut := s.refresher.taskManager.CancelResourceTask(task.TaskTypeReloadSubs, id, true); timedOut {
-		log.Warnln("等待订阅[ID:%d]刷新任务取消超时", id)
+		log.Warnf("等待订阅[ID:%d]刷新任务取消超时", id)
 	}
 	return nil
 }
@@ -260,13 +260,5 @@ func (s *subscriptionManagerImpl) RefreshAllSubscriptions(ctx context.Context, a
 // ParseAndSaveProxies 解析并保存代理
 func (s *subscriptionManagerImpl) ParseAndSaveProxies(ctx context.Context, subscription *model.Subscription, content []byte) error {
 	result, err := s.proxySyncer.Sync(ctx, subscription, content)
-	if err != nil {
-		_ = markSubscriptionInvalid(s.subscriptionRepo, subscription)
-		return err
-	}
-	if err := markSubscriptionOK(s.subscriptionRepo, subscription, content); err != nil {
-		return err
-	}
-	logProxySyncResult(subscription, result)
-	return nil
+	return finishSubscriptionSync(s.subscriptionRepo, subscription, content, result, err)
 }

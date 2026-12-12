@@ -33,7 +33,15 @@ default_sub:
   interval: "0 0 6,18 * * *"
   use_proxy: false
 
-# 多个定时任务同时运行的只能有一个，单个定时任务内子任务串行执行
+# 仅部署配置可授权私网 Webhook。方法和完整 URL 必须匹配，解析出的每个 IP 都须在 ips 中。
+webhook_private_targets: []
+# 示例（将上行的 [] 替换为以下列表）
+#  - method: PUT
+#    url: "https://notify.internal.example:9443/refresh"
+#    ips: ["10.0.0.10"]
+
+# 各步骤串行执行。资源冲突最多等待 15 分钟，整轮只补跑一次受阻步骤。
+# 所有启用步骤成功后才发送 Webhook。日常 IP 检测只补全近 24 小时测速正常的节点，失败后冷却 36 小时。
 cron_jobs:
   - name: "每12小时测速并自动封禁"
     schedule: "0 30 6,18 * * *"
@@ -45,7 +53,7 @@ cron_jobs:
     auto_ban:
       enable: true
       unit_version: 2 # 成功率使用 0-100，速度使用 B/s
-      success_rate_threshold: 0
+      success_rate_threshold: 0 # 成功率小于或等于阈值就封禁，沿用最近 N 条历史，命中即全量执行
       download_speed_threshold: 0
       upload_speed_threshold: 0
       ping_threshold: 0

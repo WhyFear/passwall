@@ -6,7 +6,7 @@ import (
 	"passwall/internal/util"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type YoutubePremiumCheck struct {
@@ -21,7 +21,7 @@ func (check *YoutubePremiumCheck) Check(ctx context.Context, ipProxy *model.IPPr
 		return canceledCheckResult(YouTubePremium)
 	}
 	if ipProxy == nil || ipProxy.ProxyClient == nil {
-		log.Errorln("YoutubePremiumCheck IPCheck error: ipProxy is nil")
+		log.Errorf("YoutubePremiumCheck IPCheck error: ipProxy is nil")
 		return &CheckResult{
 			APPName: YouTubePremium,
 			Status:  CheckStatusFail,

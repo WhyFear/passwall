@@ -2,7 +2,7 @@ package speedtester
 
 import (
 	"context"
-	"fmt"
+
 	"passwall/internal/model"
 )
 
@@ -43,7 +43,7 @@ func NewSpeedTesterFactory() SpeedTesterFactory {
 func (f *speedTesterFactoryImpl) GetSpeedTester(proxyType model.ProxyType) (SpeedTester, error) {
 	tester, exists := f.typeToTester[proxyType]
 	if !exists {
-		return nil, fmt.Errorf("unsupported proxy type for speed testing: %s", proxyType)
+		return nil, ErrUnsupported
 	}
 	return tester, nil
 }

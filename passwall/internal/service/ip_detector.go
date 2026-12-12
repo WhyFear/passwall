@@ -2,18 +2,21 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"passwall/internal/detector"
+	"passwall/internal/detector/unlockchecker"
 	"passwall/internal/model"
 	"passwall/internal/repository"
 	"passwall/internal/service/task"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -47,6 +50,7 @@ type IPDetectResp struct {
 }
 
 type IPDetectorService interface {
+	DetectScheduled(ctx context.Context, req *BatchIPDetectorReq) (int, error)
 	BatchDetect(ctx context.Context, req *BatchIPDetectorReq) error
 	DetectMissing(ctx context.Context, types []model.ProxyType, async bool) (int, error)
 	Detect(ctx context.Context, req *IPDetectorReq) error
@@ -57,16 +61,19 @@ type IPDetectorService interface {
 }
 
 type ipDetectTarget struct {
-	ProxyID         uint
-	IPInfoEnable    bool
-	APPUnlockEnable bool
-	Refresh         bool
-	OnlyMissing     bool
-	IPv4            string
-	IPv6            string
+	KnownUnlock      map[string]bool
+	ScheduledMissing bool
+	ProxyID          uint
+	IPInfoEnable     bool
+	APPUnlockEnable  bool
+	Refresh          bool
+	OnlyMissing      bool
+	IPv4             string
+	IPv6             string
 }
 
 type ipDetectorImpl struct {
+	retryAfter       sync.Map // proxy ID -> earliest automatic retry time
 	ConfigService    ConfigService
 	ProxyRepo        repository.ProxyRepository
 	ProxyIPAddress   repository.ProxyIPAddressRepository
@@ -102,7 +109,7 @@ func NewIPDetector(configService ConfigService,
 	}
 }
 
-func (i ipDetectorImpl) getDetector() (*detector.DetectorManager, error) {
+func (i *ipDetectorImpl) getDetector() (*detector.DetectorManager, error) {
 	cfg, err := i.ConfigService.GetConfig()
 	if err != nil {
 		return nil, err
@@ -110,19 +117,19 @@ func (i ipDetectorImpl) getDetector() (*detector.DetectorManager, error) {
 	return detector.NewDetectorManager(*cfg), nil
 }
 
-func (i ipDetectorImpl) detectAllProxy(ctx context.Context, proxy *model.IPProxy, ipInfoEnable bool, appUnlockEnable bool) (*detector.DetectionResult, error) {
+func (i *ipDetectorImpl) detectAllProxy(ctx context.Context, proxy *model.IPProxy, ipInfoEnable bool, appUnlockEnable bool) (*detector.DetectionResult, error) {
 	if i.detectAll != nil {
 		return i.detectAll(ctx, proxy, ipInfoEnable, appUnlockEnable)
 	}
 	det, err := i.getDetector()
 	if err != nil {
-		log.Errorln("get detector failed: %v", err)
+		log.Errorf("get detector failed: %T", err)
 		return nil, err
 	}
 	return det.DetectAll(ctx, proxy, ipInfoEnable, appUnlockEnable)
 }
 
-func (i ipDetectorImpl) BatchDetect(ctx context.Context, req *BatchIPDetectorReq) error {
+func (i *ipDetectorImpl) BatchDetect(ctx context.Context, req *BatchIPDetectorReq) error {
 	if req == nil || !req.Enabled {
 		return nil
 	}
@@ -141,7 +148,22 @@ func (i ipDetectorImpl) BatchDetect(ctx context.Context, req *BatchIPDetectorReq
 	return i.startBatchDetect(ctx, targets, req.Concurrent, req.TaskResourceID, req.Async)
 }
 
-func (i ipDetectorImpl) DetectMissing(ctx context.Context, types []model.ProxyType, async bool) (int, error) {
+// DetectScheduled returns the actual target count after skipping complete and cooling nodes.
+func (i *ipDetectorImpl) DetectScheduled(ctx context.Context, req *BatchIPDetectorReq) (int, error) {
+	if req == nil || !req.Enabled {
+		return 0, nil
+	}
+	if req.Refresh {
+		return len(req.ProxyIDList), i.BatchDetect(ctx, req)
+	}
+	targets, err := i.missingTargets(req.ProxyIDList, req.IPInfoEnable, req.APPUnlockEnable, true)
+	if err != nil {
+		return 0, err
+	}
+	return len(targets), i.startBatchDetect(ctx, targets, req.Concurrent, 0, false)
+}
+
+func (i *ipDetectorImpl) DetectMissing(ctx context.Context, types []model.ProxyType, async bool) (int, error) {
 	cfg, err := i.ConfigService.GetConfig()
 	if err != nil {
 		return 0, err
@@ -162,34 +184,9 @@ func (i ipDetectorImpl) DetectMissing(ctx context.Context, types []model.ProxyTy
 	for _, proxy := range proxies {
 		proxyIDs = append(proxyIDs, proxy.ID)
 	}
-	infoByProxyID, err := i.BatchGetInfo(proxyIDs)
+	targets, err := i.missingTargets(proxyIDs, ipCheck.IPInfo.Enable, ipCheck.AppUnlock.Enable, false)
 	if err != nil {
 		return 0, err
-	}
-
-	targets := make([]ipDetectTarget, 0, len(proxies))
-	for _, proxy := range proxies {
-		info := infoByProxyID[proxy.ID]
-		missingIPInfo := ipCheck.IPInfo.Enable && (info == nil || strings.TrimSpace(info.Risk) == "" || strings.TrimSpace(info.CountryCode) == "")
-		missingAppUnlock := ipCheck.AppUnlock.Enable && (info == nil || len(info.AppUnlock) == 0)
-		if !missingIPInfo && !missingAppUnlock {
-			continue
-		}
-		target := ipDetectTarget{
-			ProxyID:         proxy.ID,
-			IPInfoEnable:    missingIPInfo,
-			APPUnlockEnable: missingAppUnlock,
-			Refresh:         false,
-			OnlyMissing:     true,
-		}
-		if info != nil {
-			target.IPv4 = info.IPv4
-			target.IPv6 = info.IPv6
-		}
-		targets = append(targets, target)
-	}
-	if len(targets) == 0 {
-		return 0, nil
 	}
 	if err := i.startBatchDetect(ctx, targets, ipCheck.Concurrent, 0, async); err != nil {
 		return 0, err
@@ -197,123 +194,149 @@ func (i ipDetectorImpl) DetectMissing(ctx context.Context, types []model.ProxyTy
 	return len(targets), nil
 }
 
-func (i ipDetectorImpl) startBatchDetect(ctx context.Context, targets []ipDetectTarget, concurrent int, taskResourceID uint, async bool) error {
+func (i *ipDetectorImpl) missingTargets(ids []uint, ipInfo, unlock, scheduled bool) ([]ipDetectTarget, error) {
+	infoByID, err := i.BatchGetInfo(ids)
+	if err != nil {
+		return nil, err
+	}
+	targets := make([]ipDetectTarget, 0, len(ids))
+	now := time.Now()
+	for _, id := range ids {
+		if scheduled {
+			if until, ok := i.retryAfter.Load(id); ok {
+				if now.Before(until.(time.Time)) {
+					continue
+				}
+				i.retryAfter.CompareAndDelete(id, until)
+			}
+		}
+		info := infoByID[id]
+		missingInfo := ipInfo && (info == nil || strings.TrimSpace(info.Risk) == "" || strings.TrimSpace(info.CountryCode) == "")
+		missingUnlock := unlock && (info == nil || len(info.AppUnlock) == 0)
+		var known map[string]bool
+		if scheduled && unlock && info != nil {
+			known = make(map[string]bool, len(info.AppUnlock))
+			for _, item := range info.AppUnlock {
+				if appUnlockStatusRank(item.Status) > appUnlockStatusRank("fail") {
+					known[item.AppName] = true
+				}
+			}
+			for _, app := range unlockchecker.SupportedApplications() {
+				if !known[app] {
+					missingUnlock = true
+					break
+				}
+			}
+		}
+		if !missingInfo && !missingUnlock && info != nil {
+			continue
+		}
+		target := ipDetectTarget{ProxyID: id, IPInfoEnable: missingInfo, APPUnlockEnable: missingUnlock, OnlyMissing: true, ScheduledMissing: scheduled, KnownUnlock: known}
+		if info != nil {
+			target.IPv4 = info.IPv4
+			target.IPv6 = info.IPv6
+		}
+		targets = append(targets, target)
+	}
+	return targets, nil
+}
+
+func (i *ipDetectorImpl) startBatchDetect(ctx context.Context, targets []ipDetectTarget, concurrent int, taskResourceID uint, async bool) error {
+	if len(targets) == 0 {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if concurrent <= 0 {
 		concurrent = 20
 	}
-
-	taskRun, success := task.StartRunWithSpec(ctx, i.TaskManager, task.TaskSpec{
-		Type:       task.TaskTypeCheckIp,
-		ResourceID: taskResourceID,
-		Total:      len(targets),
-		Accesses: []task.TaskAccess{
-			{Resource: task.ResourceProxies, Mode: task.AccessModeRead},
-			{Resource: task.ResourceIPDetection, Mode: task.AccessModeWrite, ResourceID: taskResourceID},
-		},
-	})
+	spec := task.GlobalSpec(task.TaskTypeCheckIp, len(targets))
+	spec.ResourceID = taskResourceID
+	for j := range spec.Accesses {
+		if spec.Accesses[j].Resource == task.ResourceIPDetection {
+			spec.Accesses[j].ResourceID = taskResourceID
+		}
+	}
+	taskRun, success := task.StartRunWithSpec(ctx, i.TaskManager, spec)
 	if !success {
-		log.Errorln("start task failed, task type: %v", task.TaskTypeCheckIp)
+		log.Errorf("start task failed, task type: %v", task.TaskTypeCheckIp)
 		return task.ErrTaskConflict
 	}
 	if async {
 		go i.runBatchDetect(taskRun, targets, concurrent)
 		return nil
 	}
-	i.runBatchDetect(taskRun, targets, concurrent)
-	return nil
+	return i.runBatchDetect(taskRun, targets, concurrent)
 }
 
-func (i ipDetectorImpl) runBatchDetect(taskRun *task.TaskRun, targets []ipDetectTarget, concurrent int) {
-	finishMessage := "batch detect proxy ip finished"
+func (i *ipDetectorImpl) runBatchDetect(run *task.TaskRun, targets []ipDetectTarget, concurrent int) (result error) {
 	defer func() {
-		if recoverValue := recover(); recoverValue != nil {
-			finishMessage = "batch detect proxy ip panic"
-			log.Errorln("batch detect proxy ip panic: %v", recoverValue)
+		if recover() != nil {
+			result = errors.New("IP detection panic")
 		}
-		if contextMessage := task.MessageForContext(taskRun.Context()); contextMessage != "" {
-			finishMessage = contextMessage
+		message := ""
+		if result != nil {
+			message = result.Error()
+			log.Warnf("IP detection: %s", message)
 		}
-		taskRun.Finish(finishMessage)
+		run.FinishWithContextMessage(message)
 	}()
-
-	eg, ctx := errgroup.WithContext(taskRun.Context())
+	var failures atomic.Int32
+	eg, ctx := errgroup.WithContext(run.Context())
 	eg.SetLimit(concurrent)
-	var failureCount atomic.Int32
-	var firstFailure string
-	var firstFailureOnce sync.Once
-
-detectLoop:
 	for _, target := range targets {
-		select {
-		case <-ctx.Done():
-			break detectLoop
-		default:
+		if ctx.Err() != nil {
+			break
 		}
-
-		target := target
 		eg.Go(func() error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			var err error
 			defer func() {
-				if err := recover(); err != nil {
-					log.Errorln("batch detect proxy ip failed, proxy id: %v, err: %v", target.ProxyID, err)
-					failureCount.Add(1)
+				if recover() != nil {
+					err = errors.New("IP detector panic")
 				}
-				taskRun.IncrementProgress("")
+				if err != nil && ctx.Err() == nil {
+					failures.Add(1)
+					if target.ScheduledMissing {
+						i.retryAfter.Store(target.ProxyID, time.Now().Add(36*time.Hour))
+					}
+				} else if err == nil {
+					i.retryAfter.Delete(target.ProxyID)
+				}
+				run.IncrementProgress("")
 			}()
-			err := i.detect(ctx, &IPDetectorReq{
-				ProxyID:         target.ProxyID,
-				Enabled:         true,
-				IPInfoEnable:    target.IPInfoEnable,
-				APPUnlockEnable: target.APPUnlockEnable,
-				Refresh:         target.Refresh,
-				OnlyMissing:     target.OnlyMissing,
-				IPProxy: &model.IPProxy{
-					IPV4: target.IPv4,
-					IPV6: target.IPv6,
-				},
+			err = i.detect(ctx, &IPDetectorReq{
+				ProxyID: target.ProxyID, Enabled: true, IPInfoEnable: target.IPInfoEnable,
+				APPUnlockEnable: target.APPUnlockEnable, Refresh: target.Refresh, OnlyMissing: target.OnlyMissing,
+				IPProxy: &model.IPProxy{IPV4: target.IPv4, IPV6: target.IPv6, KnownUnlock: target.KnownUnlock},
 			})
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				failureCount.Add(1)
-				firstFailureOnce.Do(func() {
-					firstFailure = fmt.Sprintf("proxy id: %v, err: %v", target.ProxyID, err)
-				})
-			}
 			return nil
 		})
 	}
 	_ = eg.Wait()
-	if n := failureCount.Load(); n > 0 {
-		finishMessage = fmt.Sprintf("batch detect proxy ip finished, %d failure(s)", n)
-		if firstFailure != "" {
-			log.Warnln("%s, first failure: %s", finishMessage, firstFailure)
-		} else {
-			log.Warnln("%s", finishMessage)
-		}
-	} else {
-		finishMessage = "batch detect proxy ip finished"
-		log.Infoln("%s", finishMessage)
+	if err := run.Context().Err(); err != nil {
+		return err
 	}
+	if n := int(failures.Load()); n > 0 {
+		return &task.BatchError{Failed: n, Total: len(targets)}
+	}
+	return nil
 }
 
-func (i ipDetectorImpl) detect(ctx context.Context, req *IPDetectorReq) error {
+func (i *ipDetectorImpl) detect(ctx context.Context, req *IPDetectorReq) error {
 	if i.detectOne != nil {
 		return i.detectOne(ctx, req)
 	}
 	return i.Detect(ctx, req)
 }
 
-func (i ipDetectorImpl) Detect(ctx context.Context, req *IPDetectorReq) error {
-	log.Infoln("start to detect proxy ip, proxy id: %v", req.ProxyID)
+func (i *ipDetectorImpl) Detect(ctx context.Context, req *IPDetectorReq) error {
+	log.Infof("start to detect proxy ip, proxy id: %v", req.ProxyID)
 	if !req.Enabled {
-		log.Infoln("ip detector is disabled, proxy id: %v", req.ProxyID)
+		log.Infof("ip detector is disabled, proxy id: %v", req.ProxyID)
 		return nil
 	}
 	if ctx == nil {
@@ -325,28 +348,29 @@ func (i ipDetectorImpl) Detect(ctx context.Context, req *IPDetectorReq) error {
 	// get proxy
 	proxy, err := i.ProxyRepo.FindByID(req.ProxyID)
 	if err != nil {
-		log.Errorln("find proxy by id failed, proxy id: %v, err: %v", req.ProxyID, err)
+		log.Errorf("find proxy by id failed, proxy id: %v, err: %T", req.ProxyID, err)
 		return err
 	}
 	if proxy == nil {
-		log.Errorln("proxy is nil, proxy id: %v, skip...", req.ProxyID)
+		log.Errorf("proxy is nil, proxy id: %v, skip...", req.ProxyID)
 		return nil
 	}
-	knownIPv4, knownIPv6 := "", ""
-	if req.IPProxy != nil {
-		knownIPv4, knownIPv6 = req.IPProxy.IPV4, req.IPProxy.IPV6
-	}
+	known := req.IPProxy
 	req.IPProxy = model.NewIPProxy(proxy)
-	req.IPProxy.IPV4, req.IPProxy.IPV6 = knownIPv4, knownIPv6
+	defer req.IPProxy.Close()
+	if known != nil {
+		req.IPProxy.IPV4, req.IPProxy.IPV6 = known.IPV4, known.IPV6
+		req.IPProxy.KnownUnlock = known.KnownUnlock
+	}
 
 	if !req.Refresh && !req.OnlyMissing {
 		proxyIPAddress, err := i.ProxyIPAddress.FindByProxyID(req.ProxyID)
 		if err != nil {
-			log.Errorln("find proxy ip address by proxy id failed, proxy id: %v, err: %v", req.ProxyID, err)
+			log.Errorf("find proxy ip address by proxy id failed, proxy id: %v, err: %T", req.ProxyID, err)
 			return err
 		}
 		if len(proxyIPAddress) > 0 {
-			log.Infoln("refresh is disabled, have record, skip..., proxy id: %v", req.ProxyID)
+			log.Infof("refresh is disabled, have record, skip..., proxy id: %v", req.ProxyID)
 			return nil
 		}
 		// 先获取ip地址，然后如果没有记录再做其他检测
@@ -358,7 +382,7 @@ func (i ipDetectorImpl) Detect(ctx context.Context, req *IPDetectorReq) error {
 			if resp.BaseInfo.IPV4 != "" {
 				ipAddress, err := i.IPAddressRepo.FindByIP(resp.BaseInfo.IPV4)
 				if err != nil {
-					log.Errorln("find ipv4 address by ip failed, proxy id: %v, err: %v", req.ProxyID, err)
+					log.Errorf("find ipv4 address by ip failed, proxy id: %v, err: %T", req.ProxyID, err)
 					return err
 				}
 				if ipAddress != nil {
@@ -368,17 +392,17 @@ func (i ipDetectorImpl) Detect(ctx context.Context, req *IPDetectorReq) error {
 						IPType:        4,
 					})
 					if err != nil {
-						log.Errorln("create or update proxy ip address failed, proxy id: %v, err: %v", req.ProxyID, err)
+						log.Errorf("create or update proxy ip address failed, proxy id: %v, err: %T", req.ProxyID, err)
 						return err
 					}
-					log.Infoln("ip address by proxy ip is: %v, proxy id: %v", ipAddress, req.ProxyID)
+					log.Infof("reused IP address, proxy id: %d", req.ProxyID)
 					return nil
 				}
 			}
 			if resp.BaseInfo.IPV6 != "" {
 				ipAddress, err := i.IPAddressRepo.FindByIP(resp.BaseInfo.IPV6)
 				if err != nil {
-					log.Errorln("find ipv6 address by ip failed, proxy id: %v, err: %v", req.ProxyID, err)
+					log.Errorf("find ipv6 address by ip failed, proxy id: %v, err: %T", req.ProxyID, err)
 					return err
 				}
 				if ipAddress != nil {
@@ -388,10 +412,10 @@ func (i ipDetectorImpl) Detect(ctx context.Context, req *IPDetectorReq) error {
 						IPType:        6,
 					})
 					if err != nil {
-						log.Errorln("create or update proxy ip address failed, proxy id: %v, err: %v", req.ProxyID, err)
+						log.Errorf("create or update proxy ip address failed, proxy id: %v, err: %T", req.ProxyID, err)
 						return err
 					}
-					log.Infoln("ip address by proxy ip is: %v, proxy id: %v", ipAddress, req.ProxyID)
+					log.Infof("reused IP address, proxy id: %d", req.ProxyID)
 					return nil
 				}
 			}
@@ -400,24 +424,30 @@ func (i ipDetectorImpl) Detect(ctx context.Context, req *IPDetectorReq) error {
 	}
 	// below is refresh logic
 	resp, err := i.detectAllProxy(ctx, req.IPProxy, req.IPInfoEnable, req.APPUnlockEnable)
-	if err != nil {
-		return err
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if resp == nil {
+		if err != nil {
+			return err
+		}
+		return errors.New("empty IP detection result")
 	}
 	if req.OnlyMissing {
-		return i.Persister.PersistMissing(req.ProxyID, resp)
+		return errors.Join(err, i.Persister.PersistMissing(req.ProxyID, resp))
 	}
-	return i.Persister.Persist(req.ProxyID, resp)
+	return errors.Join(err, i.Persister.Persist(req.ProxyID, resp))
 }
 
-func (i ipDetectorImpl) GetInfo(req *IPDetectorReq) (*IPDetectResp, error) {
+func (i *ipDetectorImpl) GetInfo(req *IPDetectorReq) (*IPDetectResp, error) {
 	resp := &IPDetectResp{}
 	proxyIPList, err := i.ProxyIPAddress.FindByProxyID(req.ProxyID)
 	if err != nil {
-		log.Errorln("find proxy ip address by proxy id failed, err: %v", err)
+		log.Errorf("find proxy ip address by proxy id failed, err: %T", err)
 		return nil, err
 	}
 	if len(proxyIPList) == 0 {
-		log.Infoln("get ip address is empty, skip..., proxy id: %v", req.ProxyID)
+		log.Infof("get ip address is empty, skip..., proxy id: %v", req.ProxyID)
 		return nil, nil
 	}
 	// 优先取IPV4结果
@@ -427,7 +457,7 @@ func (i ipDetectorImpl) GetInfo(req *IPDetectorReq) (*IPDetectResp, error) {
 			ipAddId = proxyIP.IPAddressesID
 			ipAddress, err := i.IPAddressRepo.FindByID(proxyIP.IPAddressesID)
 			if err != nil {
-				log.Errorln("find ip address by id failed, err: %v", err)
+				log.Errorf("find ip address by id failed, err: %T", err)
 				return nil, err
 			}
 			if ipAddress.IPType == 4 {
@@ -440,7 +470,7 @@ func (i ipDetectorImpl) GetInfo(req *IPDetectorReq) (*IPDetectResp, error) {
 			}
 			ipAddress, err := i.IPAddressRepo.FindByID(proxyIP.IPAddressesID)
 			if err != nil {
-				log.Errorln("find ip address by id failed, err: %v", err)
+				log.Errorf("find ip address by id failed, err: %T", err)
 				return nil, err
 			}
 			if ipAddress.IPType == 6 {
@@ -451,7 +481,7 @@ func (i ipDetectorImpl) GetInfo(req *IPDetectorReq) (*IPDetectResp, error) {
 	// 查ip base info
 	ipBaseInfo, err := i.IPBaseInfoRepo.FindByIPAddressID(ipAddId)
 	if err != nil {
-		log.Errorln("find ip base info by ip failed, err: %v", err)
+		log.Errorf("find ip base info by ip failed, err: %T", err)
 		return nil, err
 	}
 	if ipBaseInfo != nil {
@@ -461,7 +491,7 @@ func (i ipDetectorImpl) GetInfo(req *IPDetectorReq) (*IPDetectResp, error) {
 	// 查app unlock info
 	appUnlockList, err := i.IPUnlockInfoRepo.FindByIPAddressID(ipAddId)
 	if err != nil {
-		log.Errorln("find ip unlock info by ip failed, err: %v", err)
+		log.Errorf("find ip unlock info by ip failed, err: %T", err)
 		return nil, err
 	}
 	if appUnlockList != nil {
@@ -470,8 +500,8 @@ func (i ipDetectorImpl) GetInfo(req *IPDetectorReq) (*IPDetectResp, error) {
 	return resp, nil
 }
 
-// BatchGetInfo 批量获取代理ip信息，不会返回AppUnlock结果
-func (i ipDetectorImpl) BatchGetInfo(proxyIDList []uint) (map[uint]*IPDetectResp, error) {
+// BatchGetInfo 批量获取代理 IP 与解锁信息
+func (i *ipDetectorImpl) BatchGetInfo(proxyIDList []uint) (map[uint]*IPDetectResp, error) {
 	result := make(map[uint]*IPDetectResp)
 	if len(proxyIDList) == 0 {
 		return result, nil
@@ -479,7 +509,7 @@ func (i ipDetectorImpl) BatchGetInfo(proxyIDList []uint) (map[uint]*IPDetectResp
 
 	proxyIPList, err := i.ProxyIPAddress.FindLatestByProxyIDList(proxyIDList)
 	if err != nil {
-		log.Errorln("find latest proxy ip address by proxy ids failed, err: %v", err)
+		log.Errorf("find latest proxy ip address by proxy ids failed, err: %T", err)
 		return nil, err
 	}
 
@@ -539,7 +569,7 @@ func (i ipDetectorImpl) BatchGetInfo(proxyIDList []uint) (map[uint]*IPDetectResp
 	return result, nil
 }
 
-func (i ipDetectorImpl) batchGetAppUnlockByIPAddressID(ipAddressIDsByProxyID map[uint][]uint) (map[uint][]*model.IPUnlockInfo, error) {
+func (i *ipDetectorImpl) batchGetAppUnlockByIPAddressID(ipAddressIDsByProxyID map[uint][]uint) (map[uint][]*model.IPUnlockInfo, error) {
 	allIPIDs := make([]uint, 0)
 	seen := make(map[uint]bool)
 	for _, ipAddressIDs := range ipAddressIDsByProxyID {
@@ -556,7 +586,7 @@ func (i ipDetectorImpl) batchGetAppUnlockByIPAddressID(ipAddressIDsByProxyID map
 
 	appUnlockList, err := i.IPUnlockInfoRepo.FindByIPAddressIDs(allIPIDs)
 	if err != nil {
-		log.Errorln("find ip unlock info by ip list failed, err: %v", err)
+		log.Errorf("find ip unlock info by ip list failed, err: %T", err)
 		return nil, err
 	}
 
@@ -610,19 +640,19 @@ func appUnlockStatusRank(status string) int {
 	}
 }
 
-func (i ipDetectorImpl) GetProxyIDsNotInIPAddress() ([]uint, error) {
+func (i *ipDetectorImpl) GetProxyIDsNotInIPAddress() ([]uint, error) {
 	proxyIDList, err := i.ProxyIPAddress.GetDistinctProxyIDs()
 	if err != nil {
-		log.Errorln("get distinct proxy id failed, err: %v", err)
+		log.Errorf("get distinct proxy id failed, err: %T", err)
 		return nil, err
 	}
 	return i.ProxyRepo.FindNotInIDs(proxyIDList)
 }
 
-func (i ipDetectorImpl) GetDistinctCountryCode() ([]string, error) {
+func (i *ipDetectorImpl) GetDistinctCountryCode() ([]string, error) {
 	result, err := i.IPBaseInfoRepo.GetDistinctCountryCode()
 	if err != nil {
-		log.Errorln("get distinct country code failed, err: %v", err)
+		log.Errorf("get distinct country code failed, err: %T", err)
 		return nil, err
 	}
 	return result, nil

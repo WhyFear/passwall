@@ -9,7 +9,6 @@ import (
 	"passwall/internal/detector/unlockchecker"
 	"passwall/internal/model"
 
-	"github.com/metacubex/mihomo/log"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -91,51 +90,35 @@ func (dm *DetectorManager) DetectAll(ctx context.Context, ipProxy *model.IPProxy
 	var ipInfoResultMap map[string][]*ipinfo.IPInfoResult
 	var unlockResult []*unlockchecker.CheckResult
 
-	g, groupCtx := errgroup.WithContext(ctx)
-
-	// 并发执行IP信息检测
+	// Keep successful results even when another check fails.
+	var group errgroup.Group
 	if ipInfoEnabled {
 		ipInfoResultMap = make(map[string][]*ipinfo.IPInfoResult)
-		g.Go(func() error {
-			if ipProxy.IPV4 != "" {
-				ipProxy.IP = ipProxy.IPV4
-				result, err := dm.ipInfoManager.DetectByAll(groupCtx, ipProxy)
+		group.Go(func() error {
+			var detectErr error
+			for _, ip := range []string{ipProxy.IPV4, ipProxy.IPV6} {
+				if ip == "" {
+					continue
+				}
+				target := *ipProxy
+				target.IP = ip
+				results, err := dm.ipInfoManager.DetectByAll(ctx, &target)
+				ipInfoResultMap[ip] = results
 				if err != nil {
-					log.Errorln("DetectAll IPInfo error: %v", err)
-				} else {
-					ipInfoResultMap[ipProxy.IPV4] = result
+					detectErr = err
 				}
 			}
-			if ipProxy.IPV6 != "" {
-				ipProxy.IP = ipProxy.IPV6
-				result, err := dm.ipInfoManager.DetectByAll(groupCtx, ipProxy)
-				if err != nil {
-					log.Errorln("DetectAll IPInfo error: %v", err)
-				} else {
-					ipInfoResultMap[ipProxy.IPV6] = result
-				}
-			}
-			return nil
+			return detectErr
 		})
 	}
-
-	// 并发执行解锁检测
 	if unlockEnable {
-		g.Go(func() error {
-			result, err := dm.unlockCheckManager.CheckByAll(groupCtx, ipProxy)
-			if err != nil {
-				log.Errorln("DetectAll UnlockCheck error: %v", err)
-				return err
-			}
-			unlockResult = result
-			return nil
+		group.Go(func() error {
+			var checkErr error
+			unlockResult, checkErr = dm.unlockCheckManager.CheckByAll(ctx, ipProxy)
+			return checkErr
 		})
 	}
-
-	// 等待所有goroutine完成
-	if err := g.Wait(); err != nil {
-		log.Errorln("DetectAll error: %v", err)
-	}
+	err = group.Wait()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -144,5 +127,5 @@ func (dm *DetectorManager) DetectAll(ctx context.Context, ipProxy *model.IPProxy
 		BaseInfo:        baseInfo,
 		IPInfoResultMap: ipInfoResultMap,
 		UnlockResult:    unlockResult,
-	}, nil
+	}, err
 }
