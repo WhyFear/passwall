@@ -1,9 +1,14 @@
 package parser
 
 import (
-	"github.com/metacubex/mihomo/log"
-	"gopkg.in/yaml.v3"
+	"bytes"
+	"crypto/rand"
+	"strings"
+	"unicode/utf8"
+
 	"passwall/internal/model"
+
+	"gopkg.in/yaml.v3"
 )
 
 // ClashParser Clash配置解析器
@@ -15,46 +20,71 @@ func NewClashParser() Parser {
 }
 
 type RawConfig struct {
-	Proxies   []map[string]any          `yaml:"proxies"`
+	Proxies   []yaml.Node               `yaml:"proxies"`
 	Providers map[string]map[string]any `yaml:"proxy-providers"`
+}
+
+// 仅为读取 YAML 结构临时标记坏字节，包含标记的节点不能进入存储。
+func decodeClash(content []byte) (RawConfig, string, error) {
+	var cfg RawConfig
+	err := yaml.Unmarshal(content, &cfg)
+	if err == nil || (utf8.Valid(content) && bytes.IndexByte(content, 0) < 0) {
+		return cfg, "", err
+	}
+	marker := "<" + rand.Text() + ">"
+	content = bytes.ReplaceAll(content, []byte{0}, []byte{0xff})
+	content = bytes.ToValidUTF8(content, []byte(marker))
+	cfg = RawConfig{}
+	err = yaml.Unmarshal(content, &cfg)
+	return cfg, marker, err
+}
+
+func containsMarker(value any, marker string) bool {
+	switch v := value.(type) {
+	case string:
+		return strings.Contains(v, marker)
+	case map[string]any:
+		for k, item := range v {
+			if strings.Contains(k, marker) || containsMarker(item, marker) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if containsMarker(item, marker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Parse 解析Clash配置
 func (p *ClashParser) Parse(content []byte) ([]*model.Proxy, error) {
-	// clash有两部分，一个是proxies，用户自己配置
-	//一个是proxy-providers，即订阅链接，可以使用share_url.go来解析
-	var proxyList []*model.Proxy
-
-	rawCfg := &RawConfig{}
-	if err := yaml.Unmarshal(content, rawCfg); err != nil {
+	raw, marker, err := decodeClash(content)
+	if err != nil {
 		return nil, err
 	}
-	proxiesConfig := rawCfg.Proxies
-	//providersConfig := rawCfg.Providers   // 暂时不解析provider
-
-	for _, proxy := range proxiesConfig {
-		// 转换成proxy格式
-		singleProxy, err := parseProxies(proxy)
-		if err != nil {
-			log.Warnln("parse proxy failed, error type: %T", err)
+	var list proxyList
+	for i, entry := range raw.Proxies {
+		var cfg map[string]any
+		if err := entry.Decode(&cfg); err != nil {
+			list.rejected = append(list.rejected, rejectedEntry{i + 1, "node", "invalid_config"})
 			continue
 		}
-		proxyList = append(proxyList, singleProxy)
+		if marker != "" && containsMarker(cfg, marker) {
+			list.rejected = append(list.rejected, rejectedEntry{i + 1, "source", "invalid_text"})
+			continue
+		}
+		list.add(i+1, cfg)
 	}
-	return proxyList, nil
+	return list.result()
 }
 
 // CanParse 判断是否可以解析Clash配置
 func (p *ClashParser) CanParse(content []byte) bool {
-	if content == nil {
-		return false
-	}
-	// 简单检查是否包含Clash配置的特征
-	rawCfg := &RawConfig{}
-	if err := yaml.Unmarshal(content, rawCfg); err != nil {
-		return false
-	}
-	return rawCfg.Proxies != nil
+	cfg, _, err := decodeClash(content)
+	return err == nil && cfg.Proxies != nil
 }
 
 func (p *ClashParser) GetType() model.SubscriptionType {

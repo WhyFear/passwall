@@ -7,7 +7,7 @@ import (
 
 	"sync"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -30,13 +30,14 @@ func (rm *RiskManager) DetectByAll(ctx context.Context, ipProxy *model.IPProxy) 
 	results := make([]*IPInfoResult, 0)
 	var mu sync.Mutex
 
-	g, ctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
 	for _, detector := range allDetectors {
 		d := detector
-		g.Go(func() error {
+		g.Go(func() (retErr error) {
 			defer func() {
 				if err := recover(); err != nil {
-					log.Errorln("batch detect proxy ip failed, detector: %v, err: %v", detector, err)
+					retErr = fmt.Errorf("IP detector panic")
+					log.Errorf("batch detect proxy ip failed, detector: %T, err: %T", detector, err)
 				}
 			}()
 			if ctx.Err() != nil {
@@ -46,9 +47,15 @@ func (rm *RiskManager) DetectByAll(ctx context.Context, ipProxy *model.IPProxy) 
 			if err != nil {
 				return fmt.Errorf("检测器执行失败: %w", err)
 			}
+			if result == nil {
+				return fmt.Errorf("empty IP detector result")
+			}
 			mu.Lock()
 			results = append(results, result)
 			mu.Unlock()
+			if result.Risk.IPRiskType == IPRiskTypeDetectFailed {
+				return fmt.Errorf("IP risk check failed")
+			}
 			return nil
 		})
 	}

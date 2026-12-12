@@ -1,13 +1,15 @@
 package repository
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"passwall/internal/model"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 
 	"gorm.io/gorm/clause"
 
@@ -54,15 +56,14 @@ type ProxyRepository interface {
 	//FindBySubscriptionID(subscriptionID uint) ([]*model.Proxy, error)  // 暂时用不上
 	FindByDomainPortPassword(domain string, port int, password string) (*model.Proxy, error)
 	FindPage(query PageQuery) (*PageResult, error)
-	FindIDsAfter(afterID uint, limit int) ([]uint, error)
+	FindIDsAfter(afterID uint, limit int, testedSince time.Time) ([]uint, error)
 	FindByName(name string) (*model.Proxy, error)
 	FindNotInIDs(ids []uint) ([]uint, error)
 	Create(proxy *model.Proxy) error
 	BatchCreate(proxies []*model.Proxy) error
-	BatchUpdateProxyStatus(proxyIDs []uint, status model.ProxyStatus) error
+	BatchUpdateProxyStatus(ctx context.Context, proxyIDs []uint, status model.ProxyStatus) (int64, error)
 	BatchUpdateProxyConfig(proxies []*model.Proxy) error
 	Update(proxy *model.Proxy) error
-	UpdateSpeedTestInfo(proxy *model.Proxy) error
 	UpdateProxyConfig(proxy *model.Proxy) error
 	UpdateProxyStatus(proxy *model.Proxy) error
 	PinProxy(id uint, pin bool) error
@@ -205,14 +206,19 @@ func (r *GormProxyRepository) FindPage(query PageQuery) (*PageResult, error) {
 	return &result, nil
 }
 
-func (r *GormProxyRepository) FindIDsAfter(afterID uint, limit int) ([]uint, error) {
+func (r *GormProxyRepository) FindIDsAfter(afterID uint, limit int, testedSince time.Time) ([]uint, error) {
 	if limit <= 0 {
 		limit = 500
 	}
 	var ids []uint
-	err := r.db.Model(&model.Proxy{}).
-		Where("id > ? AND status != ?", afterID, model.ProxyStatusBanned).
-		Order("id").Limit(limit).Pluck("id", &ids).Error
+	query := r.db.Model(&model.Proxy{}).Where("id > ?", afterID)
+	if testedSince.IsZero() {
+		query = query.Where("status != ?", model.ProxyStatusBanned)
+	} else {
+		query, _ = r.applyNodeFilter(query, &NodeFilter{Status: []model.ProxyStatus{model.ProxyStatusOK}})
+		query = query.Where("latest_test_time >= ?", testedSince)
+	}
+	err := query.Order("id").Limit(limit).Pluck("id", &ids).Error
 	return ids, err
 }
 
@@ -307,7 +313,7 @@ func (r *GormProxyRepository) BatchCreate(proxies []*model.Proxy) error {
 			exist[key] = true
 			uniqueProxies = append(uniqueProxies, proxy)
 		} else {
-			log.Infoln("跳过重复的代理节点")
+			log.Infof("跳过重复的代理节点")
 		}
 	}
 
@@ -331,20 +337,6 @@ func (r *GormProxyRepository) BatchCreate(proxies []*model.Proxy) error {
 // Update 更新代理服务器
 func (r *GormProxyRepository) Update(proxy *model.Proxy) error {
 	return r.db.Save(proxy).Error
-}
-
-// UpdateSpeedTestInfo 只更新代理服务器的测速信息
-func (r *GormProxyRepository) UpdateSpeedTestInfo(proxy *model.Proxy) error {
-	return r.db.Model(proxy).
-		Select("ping", "download_speed", "upload_speed", "latest_test_time", "status", "updated_at").
-		Updates(map[string]interface{}{
-			"ping":             proxy.Ping,
-			"download_speed":   proxy.DownloadSpeed,
-			"upload_speed":     proxy.UploadSpeed,
-			"latest_test_time": proxy.LatestTestTime,
-			"status":           proxy.Status,
-			"updated_at":       time.Now(),
-		}).Error
 }
 
 // UpdateProxyConfig 只更新代理服务器的基本配置信息
@@ -372,66 +364,31 @@ func (r *GormProxyRepository) UpdateProxyStatus(proxy *model.Proxy) error {
 }
 
 // BatchUpdateProxyStatus 批量更新代理服务器的状态
-func (r *GormProxyRepository) BatchUpdateProxyStatus(proxyIDs []uint, status model.ProxyStatus) error {
+func (r *GormProxyRepository) BatchUpdateProxyStatus(ctx context.Context, proxyIDs []uint, status model.ProxyStatus) (int64, error) {
 	if len(proxyIDs) == 0 {
-		return nil
+		return 0, nil
 	}
-
-	return r.db.Model(&model.Proxy{}).
-		Where("id IN ?", proxyIDs).
-		Updates(map[string]interface{}{
-			"status":     status,
-			"updated_at": time.Now(),
-		}).Error
+	var affected int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// PostgreSQL extended protocol limits bind parameters per statement.
+		for ids := range slices.Chunk(proxyIDs, 500) {
+			res := tx.Model(&model.Proxy{}).Where("id IN ? AND status != ?", ids, status).Update("status", status)
+			if res.Error != nil {
+				return res.Error
+			}
+			affected += res.RowsAffected
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 // Delete 删除代理服务器
 func (r *GormProxyRepository) Delete(id uint) error {
 	return r.db.Delete(&model.Proxy{}, id).Error
-}
-
-// SaveSpeedTestResult 保存测速结果
-func (r *GormProxyRepository) SaveSpeedTestResult(proxyID uint, result *model.SpeedTestResult) error {
-	// 1. 更新代理服务器的测速信息
-	proxy, err := r.FindByID(proxyID)
-	if err != nil || proxy == nil {
-		return fmt.Errorf("find proxy by id error: %w", err)
-	}
-
-	// 更新测速结果
-	proxy.Ping = result.Ping
-	proxy.DownloadSpeed = result.DownloadSpeed
-	proxy.UploadSpeed = result.UploadSpeed
-
-	// 根据测速结果更新状态
-	if result.Error != nil {
-		proxy.Status = model.ProxyStatusFailed
-	} else if result.DownloadSpeed < 100 { // 假设下载速度低于100KB/s为慢
-		proxy.Status = model.ProxyStatusUnknowError
-	} else {
-		proxy.Status = model.ProxyStatusOK
-	}
-
-	// 更新测试时间
-	now := time.Now()
-	proxy.LatestTestTime = &now
-
-	// 2. 保存历史记录
-	history := &model.SpeedTestHistory{
-		ProxyID:       proxyID,
-		Ping:          result.Ping,
-		DownloadSpeed: result.DownloadSpeed,
-		UploadSpeed:   result.UploadSpeed,
-		TestTime:      time.Now(),
-	}
-
-	// 使用事务保存
-	return r.db.Transaction(func(tx *gorm.DB) error {
-		if err := r.UpdateSpeedTestInfo(proxy); err != nil {
-			return err
-		}
-		return tx.Create(history).Error
-	})
 }
 
 // GetTypes 获取所有代理类型
@@ -485,7 +442,7 @@ func (r *GormProxyRepository) BatchUpdateProxyConfig(proxies []*model.Proxy) err
 					"status":          proxy.Status,
 					"updated_at":      time.Now(),
 				}).Error; err != nil {
-				log.Errorln("事务中更新代理 %d 配置失败: %v", proxy.ID, err)
+				log.Errorf("事务中更新代理 %d 配置失败: %T", proxy.ID, err)
 				return err
 			}
 		}

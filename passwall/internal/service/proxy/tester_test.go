@@ -45,7 +45,7 @@ func TestTesterCancellationStopsPendingTests(t *testing.T) {
 		{ID: 2, Type: model.ProxyTypeVMess},
 		{ID: 3, Type: model.ProxyTypeVMess},
 	}}
-	historyRepo := &fakeTesterHistoryRepo{}
+	historyRepo := &fakeTesterHistoryRepo{nodes: proxyRepo}
 	tester := NewTester(
 		proxyRepo,
 		historyRepo,
@@ -118,7 +118,7 @@ func TestTesterRejectsWhenProxyWriteTaskIsActive(t *testing.T) {
 func TestTesterRecordsFailedAttempt(t *testing.T) {
 	proxyToTest := &model.Proxy{ID: 1, Type: model.ProxyTypeVMess, Ping: 50, DownloadSpeed: 1024, UploadSpeed: 512}
 	proxyRepo := &fakeTesterProxyRepo{proxies: []*model.Proxy{proxyToTest}}
-	historyRepo := &fakeTesterHistoryRepo{}
+	historyRepo := &fakeTesterHistoryRepo{nodes: proxyRepo}
 	tester := NewTester(
 		proxyRepo,
 		historyRepo,
@@ -139,9 +139,9 @@ func TestTesterRecordsFailedAttempt(t *testing.T) {
 	assert.NotNil(t, proxyRepo.updated[0].LatestTestTime)
 }
 
-func TestTesterRecordsPanickingAttempt(t *testing.T) {
+func TestTesterSkipsPanickingAttempt(t *testing.T) {
 	proxyRepo := &fakeTesterProxyRepo{proxies: []*model.Proxy{{ID: 1, Type: model.ProxyTypeVMess}}}
-	historyRepo := &fakeTesterHistoryRepo{}
+	historyRepo := &fakeTesterHistoryRepo{nodes: proxyRepo}
 	tester := NewTester(
 		proxyRepo,
 		historyRepo,
@@ -153,11 +153,9 @@ func TestTesterRecordsPanickingAttempt(t *testing.T) {
 		task.NewTaskManager(),
 	)
 
-	require.NoError(t, tester.TestProxies(context.Background(), &TestRequest{Concurrent: 1}, false))
-	require.Len(t, historyRepo.created, 1)
-	assert.Zero(t, historyRepo.created[0].DownloadSpeed)
-	require.Len(t, proxyRepo.updated, 1)
-	assert.Equal(t, model.ProxyStatusFailed, proxyRepo.updated[0].Status)
+	require.Error(t, tester.TestProxies(context.Background(), &TestRequest{Concurrent: 1}, false))
+	assert.Empty(t, historyRepo.created)
+	assert.Empty(t, proxyRepo.updated)
 }
 
 func TestTesterPassesAppUnlockFilterToRepository(t *testing.T) {
@@ -191,8 +189,8 @@ func TestTesterPassesAppUnlockFilterToRepository(t *testing.T) {
 }
 
 type fakeTesterProxyRepo struct {
+	err error
 	repository.ProxyRepository
-	mu      sync.Mutex
 	proxies []*model.Proxy
 	updated []*model.Proxy
 	filter  *repository.NodeFilter
@@ -216,22 +214,26 @@ func (r *fakeTesterProxyRepo) FindByFilter(filter *repository.NodeFilter) ([]*mo
 	return r.proxies, nil
 }
 
-func (r *fakeTesterProxyRepo) UpdateSpeedTestInfo(proxy *model.Proxy) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.updated = append(r.updated, proxy)
-	return nil
-}
-
 type fakeTesterHistoryRepo struct {
+	err error
 	repository.SpeedTestHistoryRepository
 	mu      sync.Mutex
+	nodes   *fakeTesterProxyRepo
 	created []*model.SpeedTestHistory
 }
 
-func (r *fakeTesterHistoryRepo) Create(history *model.SpeedTestHistory) error {
+func (r *fakeTesterHistoryRepo) SaveSpeedTestResult(_ context.Context, history *model.SpeedTestHistory, status model.ProxyStatus) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.err != nil {
+		return r.err
+	}
+	if r.nodes != nil {
+		if r.nodes.err != nil {
+			return r.nodes.err
+		}
+		r.nodes.updated = append(r.nodes.updated, &model.Proxy{ID: history.ProxyID, Status: status, LatestTestTime: &history.TestTime})
+	}
 	r.created = append(r.created, history)
 	return nil
 }
@@ -431,4 +433,55 @@ func TestTesterMutualExclusionGlobalVsResource(t *testing.T) {
 		close(release)
 		<-done
 	})
+}
+
+func TestTesterDoesNotRecordLocalFailures(t *testing.T) {
+	for _, failure := range []error{speedtester.ErrUnsupported, speedtester.ErrInvalidConfig} {
+		nodes := &fakeTesterProxyRepo{proxies: []*model.Proxy{{ID: 1, Type: model.ProxyTypeWireGuard, Status: model.ProxyStatusOK}}}
+		history := &fakeTesterHistoryRepo{nodes: nodes}
+		speed := &fakeTesterSpeedTester{testFunc: func(context.Context, *model.Proxy) (*model.SpeedTestResult, error) { return nil, failure }}
+		tester := NewTester(nodes, history, &fakeTesterSpeedFactory{tester: speed}, task.NewTaskManager())
+		err := tester.TestProxies(context.Background(), &TestRequest{}, false)
+		var batch *task.BatchError
+		require.ErrorAs(t, err, &batch)
+		require.Equal(t, 1, batch.Skipped)
+		require.Zero(t, batch.Failed)
+		require.Empty(t, history.created)
+		require.Empty(t, nodes.updated)
+		require.Equal(t, model.ProxyStatusOK, nodes.proxies[0].Status)
+	}
+}
+
+func TestSpeedTestPropagatesWriteFailure(t *testing.T) {
+	for _, saveHistory := range []bool{true, false} {
+		nodes := &fakeTesterProxyRepo{proxies: []*model.Proxy{{ID: 1}}}
+		history := &fakeTesterHistoryRepo{nodes: nodes}
+		if saveHistory {
+			history.err = errors.New("secret")
+		} else {
+			nodes.err = errors.New("secret")
+		}
+		tester := NewTester(nodes, history, &fakeTesterSpeedFactory{tester: &fakeTesterSpeedTester{}}, task.NewTaskManager())
+		err := tester.TestProxies(context.Background(), &TestRequest{}, false)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "secret")
+		require.Empty(t, nodes.updated)
+		require.Empty(t, history.created)
+	}
+}
+
+func TestTesterExplicitIDsSkipBannedNodes(t *testing.T) {
+	nodes := &fakeTesterProxyRepo{proxies: []*model.Proxy{
+		{ID: 1, Status: model.ProxyStatusBanned}, {ID: 2, Status: model.ProxyStatusPending},
+	}}
+	history := &fakeTesterHistoryRepo{nodes: nodes}
+	tester := NewTester(nodes, history, &fakeTesterSpeedFactory{tester: &fakeTesterSpeedTester{}}, task.NewTaskManager())
+	for _, ids := range [][]int64{{1}, {1, 2, 3}} {
+		require.NoError(t, tester.TestProxies(context.Background(), &TestRequest{ProxyIDs: ids}, false))
+	}
+	require.Equal(t, model.ProxyStatusBanned, nodes.proxies[0].Status)
+	require.Len(t, history.created, 1)
+	require.EqualValues(t, 2, history.created[0].ProxyID)
+	require.Len(t, nodes.updated, 1)
+	require.EqualValues(t, 2, nodes.updated[0].ID)
 }

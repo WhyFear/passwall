@@ -1,10 +1,13 @@
 package parser
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -55,23 +58,23 @@ func TestShareURLParser_CanNotParse(t *testing.T) {
 	assert.Equal(t, 0, len(proxies))
 }
 
-func TestShareURLParser_H2opts(t *testing.T) {
-	contentList := []string{
-		"vless://a2eda8e1-4452-481b-9a71-aab18d3ed17e@188.245.181.233:8880?security=none&encryption=none&host=eN.TwiTtER.cOM.:8880/?JOKERRVPNBIA_CHANEL@JOKERRVPN&headerType=http&type=tcp#🔥Join+Telegram:@Farah_VPN🟣",
-	}
-	content := []byte(strings.Join(contentList, "\n"))
-
-	p := NewShareURLParser()
-
-	proxies, _ := p.Parse(content)
-
-	assert.Equal(t, len(contentList), len(proxies))
-	for _, proxy := range proxies {
-		config := make(map[string]interface{})
-		_ = json.Unmarshal([]byte(proxy.Config), &config)
-
-		h2opt := config["h2-opts"].(map[string]interface{})
-		assert.Equal(t, "/", h2opt["path"])
+func TestShareURLParser_HTTPTransports(t *testing.T) {
+	for _, tt := range []struct {
+		query, network string
+		path           any
+	}{
+		{"type=tcp&headerType=http", "http", []any{"/"}},
+		{"type=h2", "h2", "/"},
+	} {
+		nodes, err := NewShareURLParser().Parse([]byte("vless://00000000-0000-4000-8000-000000000001@example.test:443?" + tt.query + "#test"))
+		require.NoError(t, err)
+		require.Len(t, nodes, 1)
+		var cfg map[string]any
+		require.NoError(t, json.Unmarshal([]byte(nodes[0].Config), &cfg))
+		require.Equal(t, tt.network, cfg["network"])
+		opts, ok := cfg[tt.network+"-opts"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, tt.path, opts["path"])
 	}
 }
 
@@ -85,4 +88,61 @@ func TestShareURLParser_CanParseChecker(t *testing.T) {
 	assert.False(t, p.CanParse([]byte(content2)))
 	assert.True(t, p.CanParse([]byte(content3)))
 	assert.True(t, p.CanParse([]byte(content4)))
+}
+
+func TestShareURLRejectsBadTextBeforeDecodingAndLookup(t *testing.T) {
+	var output bytes.Buffer
+	defer log.SetOutput(log.StandardLogger().Out)
+	log.SetOutput(&output)
+	malformed := base64.StdEncoding.EncodeToString([]byte("{\"ps\":\"broken\",\"add\":\"example.test\",\"port\":443,\"id\":\"hidden\xffsecret\"}"))
+	input := strings.Join([]string{
+		"vmess://" + malformed,
+		"vless://hidden%FFsecret@example.test:443#bad",
+		"hysteria://example.test:443?auth=hidden%00secret#bad",
+		"tuic://hidden%FFsecret@example.test:443#bad",
+		"tuic://hidden%00secret@example.test:443#bad",
+		"trojan://hidden\x00secret@example.test:443#bad",
+		"trojan://good@example.test:443#ok",
+	}, "\n")
+	for _, content := range []string{input, base64.StdEncoding.EncodeToString([]byte(input))} {
+		nodes, n, err := ParseForStorage(NewShareURLParser(), []byte(content), 103)
+		require.NoError(t, err)
+		require.Equal(t, 6, n)
+		require.Len(t, nodes, 1)
+		require.Equal(t, "good", nodes[0].Password)
+	}
+	require.Contains(t, output.String(), "订阅[ID:103] 跳过节点 #1")
+	require.NotContains(t, output.String(), "secret")
+	require.NotContains(t, output.String(), malformed)
+}
+
+func TestShareURLCountsDroppedLinesAndPreservesDuplicateNames(t *testing.T) {
+	body := strings.Join([]string{
+		"# comment", "", "trojan://ok@one.test:443#same", "trojan://user@two.test:bad#bad",
+		"trojan://user%XX@two.test:443#bad", "// comment", "trojan://ok@three.test:443#same",
+		"vmess://" + base64.StdEncoding.EncodeToString([]byte("not json")),
+		"tuic://private%FFvalue@four.test:443#ignored",
+	}, "\r\n")
+	for _, content := range []string{body, base64.StdEncoding.EncodeToString([]byte(body))} {
+		nodes, err := NewShareURLParser().Parse([]byte(content))
+		require.Len(t, nodes, 2)
+		require.Equal(t, "same", nodes[0].Name)
+		require.Equal(t, "same-01", nodes[1].Name)
+		var rejected rejectedEntries
+		require.ErrorAs(t, err, &rejected)
+		var indexes []int
+		for _, entry := range rejected {
+			indexes = append(indexes, entry.index)
+		}
+		require.ElementsMatch(t, []int{4, 5, 8, 9}, indexes)
+		require.NotContains(t, err.Error(), "private")
+	}
+}
+
+func TestShareURLMultiPortDoesNotHideDroppedLine(t *testing.T) {
+	input := "mierus://u:p@one.test?port=443&protocol=TCP&port=444&protocol=TCP#multi\ntrojan://bad@two.test:bad#bad"
+	nodes, rejected, err := ParseForStorage(NewShareURLParser(), []byte(input), 23)
+	require.NoError(t, err)
+	require.Len(t, nodes, 2)
+	require.Equal(t, 1, rejected)
 }

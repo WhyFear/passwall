@@ -3,12 +3,13 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"passwall/internal/model"
 	"passwall/internal/repository"
 	"passwall/internal/service/task"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type BanProxyReq struct {
@@ -24,13 +25,13 @@ type ProxyService interface {
 	GetProxyByID(id uint) (*model.Proxy, error)
 	GetProxyCountsBySubscriptionIDs(subscriptionIDs []uint) (map[uint]repository.SubscriptionProxyCounts, error)
 	GetProxiesByFilters(filters *repository.NodeFilter, sort string, sortOrder string, page int, pageSize int) ([]*model.Proxy, int64, error)
-	GetProxyIDsAfter(afterID uint, limit int) ([]uint, error)
+	GetProxyIDsAfter(afterID uint, limit int, testedSince time.Time) ([]uint, error)
 	GetProxyByName(name string) (*model.Proxy, error)
 	CreateProxy(proxy *model.Proxy) error
 	BatchCreateProxies(proxies []*model.Proxy) error
 	GetTypes() ([]string, error)
 	PinProxy(id uint, pin bool) error
-	BanProxy(ctx context.Context, req BanProxyReq) error
+	BanProxy(ctx context.Context, req BanProxyReq) (int64, error)
 }
 
 type DefaultProxyService struct {
@@ -86,8 +87,8 @@ func (s *DefaultProxyService) GetProxiesByFilters(filters *repository.NodeFilter
 	return queryResult.Items, queryResult.Total, err
 }
 
-func (s *DefaultProxyService) GetProxyIDsAfter(afterID uint, limit int) ([]uint, error) {
-	return s.proxyRepo.FindIDsAfter(afterID, limit)
+func (s *DefaultProxyService) GetProxyIDsAfter(afterID uint, limit int, testedSince time.Time) ([]uint, error) {
+	return s.proxyRepo.FindIDsAfter(afterID, limit, testedSince)
 }
 
 func buildProxyOrderBy(sort string, sortOrder string) string {
@@ -140,124 +141,80 @@ func (s *DefaultProxyService) PinProxy(id uint, pin bool) error {
 	return s.proxyRepo.PinProxy(id, pin)
 }
 
-func (s *DefaultProxyService) BanProxy(ctx context.Context, req BanProxyReq) error {
-	var finishMessage string
-
-	taskRun, success := task.StartRunWithSpec(ctx, s.taskManager, task.TaskSpec{
-		Type:  task.TaskTypeBanProxy,
-		Total: 0,
-		Accesses: []task.TaskAccess{
-			{Resource: task.ResourceProxies, Mode: task.AccessModeWrite},
-			{Resource: task.ResourceSpeedHistory, Mode: task.AccessModeRead},
-		},
-	})
-	if !success {
-		log.Warnln("已有冲突的代理任务正在运行")
-		return task.ErrTaskConflict
+func (s *DefaultProxyService) BanProxy(ctx context.Context, req BanProxyReq) (int64, error) {
+	run, started := task.StartRunWithSpec(ctx, s.taskManager, task.GlobalSpec(task.TaskTypeBanProxy, 0))
+	if !started {
+		return 0, task.ErrTaskConflict
 	}
-	taskCtx := taskRun.Context()
-
-	// 确保在函数返回时完成任务
-	defer func() {
-		taskRun.Finish(finishMessage)
-	}()
-
+	defer run.FinishWithContextMessage("")
+	ctx = run.Context()
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 	if req.ID > 0 {
-		proxy, err := s.proxyRepo.FindByID(req.ID)
+		node, err := s.proxyRepo.FindByID(req.ID)
 		if err != nil {
-			errMsg := fmt.Sprintf("找不到指定的代理：%v", req.ID)
-			log.Errorln("%s", errMsg)
-			finishMessage = errMsg
-			return err
+			return 0, err
 		}
-		proxy.Status = model.ProxyStatusBanned
-		err = s.proxyRepo.UpdateProxyStatus(proxy)
-		if err != nil {
-			errMsg := fmt.Sprintf("更新代理状态失败：%v", err)
-			log.Errorln("%s", errMsg)
-			finishMessage = errMsg
-			return err
+		if node == nil {
+			return 0, fmt.Errorf("proxy %d not found", req.ID)
 		}
-		return nil
+		if node.Status == model.ProxyStatusBanned {
+			return 0, nil
+		}
+		node.Status = model.ProxyStatusBanned
+		if err := s.proxyRepo.UpdateProxyStatus(node); err != nil {
+			return 0, err
+		}
+		return 1, nil
 	}
-
-	// 检查阈值是否合法
 	if req.SuccessRateThreshold < 0 || req.SuccessRateThreshold > 100 {
-		req.SuccessRateThreshold = 0
+		return 0, fmt.Errorf("invalid success rate threshold")
 	}
 	if req.TestTimes <= 0 {
 		req.TestTimes = 5
 	}
-	// 先取出所有满足条件的代理
 	allProxies, err := s.proxyRepo.FindAll()
 	if err != nil {
-		finishMessage = "获取所有代理失败：" + err.Error()
-		log.Errorln("%s", finishMessage)
-		return err
+		return 0, err
 	}
-
-	log.Infoln("找到 %d 个代理", len(allProxies))
-	taskRun.UpdateTotal(len(allProxies))
-	// 收集需要封禁的代理ID
-	proxiesToBan := make([]uint, 0)
-
-	// 遍历所有代理，收集需要封禁的代理
-	for i, proxy := range allProxies {
-		// 检查任务是否被取消
-		select {
-		case <-taskCtx.Done():
-			log.Warnln("批量封禁代理任务被取消")
-			finishMessage = fmt.Sprintf("任务被取消，共封禁 %d 个代理", len(proxiesToBan))
-			return nil
-		default:
+	run.UpdateTotal(len(allProxies))
+	var ids []uint
+	for _, node := range allProxies {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
 		}
-
-		page := repository.PageQuery{
-			Page:     1,
-			PageSize: req.TestTimes,
-		}
-		speedTestHistory, err := s.speedTestHistoryRepo.FindByProxyID(proxy.ID, page)
+		histories, err := s.speedTestHistoryRepo.FindByProxyID(node.ID, repository.PageQuery{Page: 1, PageSize: req.TestTimes})
 		if err != nil {
-			log.Warnln("获取代理测速历史失败：%v", err)
+			return 0, fmt.Errorf("read history for proxy %d: %w", node.ID, err)
+		}
+		run.IncrementProgress("")
+		if len(histories.Items) < req.TestTimes {
 			continue
 		}
-		// 先判断是否有足够的测速历史记录
-		if len(speedTestHistory.Items) < req.TestTimes {
-			log.Infoln("代理 %d 的测速历史记录不足 %d 条，跳过", proxy.ID, req.TestTimes)
-			continue
-		}
-		// 计算成功率：下载成功是基础条件，其他启用的阈值必须全部达标。
-		successCount := 0
-		for _, history := range speedTestHistory.Items {
-			if speedTestMeetsThresholds(history, req) {
-				successCount++
+		successes := 0
+		for _, h := range histories.Items {
+			if speedTestMeetsThresholds(h, req) {
+				successes++
 			}
 		}
-		successRate := float64(successCount) / float64(req.TestTimes) * 100
-		if successRateBelowThreshold(successCount, req.TestTimes, req.SuccessRateThreshold) {
-			log.Infoln("代理 %d 的成功数为 %v，成功率为 %.2f，低于阈值 %v，将被封禁", proxy.ID, successCount, successRate, req.SuccessRateThreshold)
-			proxiesToBan = append(proxiesToBan, proxy.ID)
-		}
-
-		// 更新进度
-		taskRun.UpdateProgress(i+1, "")
-	}
-
-	// 批量更新需要封禁的代理状态
-	if len(proxiesToBan) > 0 {
-		if err := s.proxyRepo.BatchUpdateProxyStatus(proxiesToBan, model.ProxyStatusBanned); err != nil {
-			log.Errorln("批量更新代理状态失败：%v", err)
-		} else {
-			log.Infoln("批量封禁了 %d 个代理", len(proxiesToBan))
+		if successRateAtOrBelowThreshold(successes, req.TestTimes, req.SuccessRateThreshold) {
+			ids = append(ids, node.ID)
 		}
 	}
-	log.Infoln("处理完成，共封禁 %d 个代理,共计 %d 个代理", len(proxiesToBan), len(allProxies))
-
-	return nil
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	updated, err := s.proxyRepo.BatchUpdateProxyStatus(ctx, ids, model.ProxyStatusBanned)
+	if err != nil {
+		return 0, err
+	}
+	log.Infof("批量封禁完成，检查 %d 个，命中 %d 个，实际封禁 %d 个", len(allProxies), len(ids), updated)
+	return updated, nil
 }
 
-func successRateBelowThreshold(successCount, total int, threshold float64) bool {
-	return total > 0 && float64(successCount)/float64(total)*100 < threshold
+func successRateAtOrBelowThreshold(successCount, total int, threshold float64) bool {
+	return total > 0 && float64(successCount)*100/float64(total) <= threshold
 }
 
 func speedTestMeetsThresholds(history *model.SpeedTestHistory, req BanProxyReq) bool {

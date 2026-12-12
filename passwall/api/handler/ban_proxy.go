@@ -2,19 +2,21 @@ package handler
 
 import (
 	"context"
-	"github.com/gin-gonic/gin"
-	"github.com/metacubex/mihomo/log"
 	"net/http"
+
 	"passwall/internal/service/proxy"
+
+	"github.com/gin-gonic/gin"
+	log "github.com/sirupsen/logrus"
 )
 
 type BanProxyReq struct {
-	ID                     uint    `json:"id"`
-	SuccessRateThreshold   float64 `json:"success_rate_threshold"`
-	DownloadSpeedThreshold int     `json:"download_speed_threshold"`
-	UploadSpeedThreshold   int     `json:"upload_speed_threshold"`
-	PingThreshold          int     `json:"ping_threshold"`
-	TestTimes              int     `json:"test_times"`
+	ID                     uint     `json:"id"`
+	SuccessRateThreshold   *float64 `json:"success_rate_threshold" binding:"required_if=ID 0,omitempty,min=0,max=100"`
+	DownloadSpeedThreshold int      `json:"download_speed_threshold"`
+	UploadSpeedThreshold   int      `json:"upload_speed_threshold"`
+	PingThreshold          int      `json:"ping_threshold"`
+	TestTimes              int      `json:"test_times"`
 }
 
 func BanProxy(ctx context.Context, service proxy.ProxyService) gin.HandlerFunc {
@@ -30,15 +32,17 @@ func BanProxy(ctx context.Context, service proxy.ProxyService) gin.HandlerFunc {
 		}
 		serviceReq := proxy.BanProxyReq{
 			ID:                     req.ID,
-			SuccessRateThreshold:   req.SuccessRateThreshold,
 			DownloadSpeedThreshold: req.DownloadSpeedThreshold,
 			UploadSpeedThreshold:   req.UploadSpeedThreshold,
 			PingThreshold:          req.PingThreshold,
 			TestTimes:              req.TestTimes,
 		}
+		if req.SuccessRateThreshold != nil {
+			serviceReq.SuccessRateThreshold = *req.SuccessRateThreshold
+		}
 		go func() {
-			if err := service.BanProxy(ctx, serviceReq); err != nil {
-				log.Errorln("处理代理封禁请求失败：%v", err)
+			if _, err := service.BanProxy(ctx, serviceReq); err != nil {
+				log.Errorf("处理代理封禁请求失败：%T", err)
 			}
 		}()
 

@@ -19,7 +19,7 @@ import (
 	"passwall/internal/util"
 
 	"github.com/gin-gonic/gin"
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 )
 
@@ -53,37 +53,42 @@ type subProcessor struct {
 }
 
 // run 核心流水线：解析器 -> 查重 -> 创建订阅 -> 解析节点 -> 节点入库 -> 触发后续
-func (p *subProcessor) run(url, reqType string, content []byte) (*model.Subscription, int, error) {
+func (p *subProcessor) run(url, reqType string, content []byte) (*model.Subscription, int, int, error) {
 	// 1. 获取解析器
 	psr, err := p.parserFactory.GetParser(reqType, content)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%w: 不支持的解析类型: %v", errInvalidSubscription, err)
+		return nil, 0, 0, fmt.Errorf("%w: 不支持的解析类型: %T", errInvalidSubscription, err)
 	}
 
 	// 2. 查重处理
+	if !model.ValidText(url) {
+		return nil, 0, 0, errInvalidSubscription
+	}
 	existing, err := p.subscriptionManager.GetSubscriptionByURL(url)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, 0, fmt.Errorf("查询订阅失败: %w", err)
+		return nil, 0, 0, fmt.Errorf("查询订阅失败: %w", err)
 	}
 	if existing != nil {
-		return existing, 0, fmt.Errorf("%w (ID:%d)", errSubscriptionExists, existing.ID)
+		return existing, 0, 0, fmt.Errorf("%w (ID:%d)", errSubscriptionExists, existing.ID)
 	}
 
 	// 3. 订阅源初始化入库
 	sub := &model.Subscription{
-		URL:     url,
-		Content: string(content),
-		Type:    psr.GetType(),
-		Status:  model.SubscriptionStatusPending,
+		URL:    url,
+		Type:   psr.GetType(),
+		Status: model.SubscriptionStatusPending,
+	}
+	if model.ValidText(string(content)) {
+		sub.Content = string(content)
 	}
 	if err := p.subscriptionManager.CreateSubscription(sub); err != nil {
-		return nil, 0, fmt.Errorf("保存订阅失败: %w", err)
+		return nil, 0, 0, fmt.Errorf("保存订阅失败: %w", err)
 	}
 
 	// 4. 解析代理节点
-	proxies, err := psr.Parse(content)
+	proxies, rejected, err := parser.ParseForStorage(psr, content, sub.ID)
 	if err != nil {
-		return p.failSubscription(sub, fmt.Errorf("%w: 解析节点失败: %v", errInvalidSubscription, err))
+		return p.failSubscription(sub, fmt.Errorf("%w: 解析节点失败: %T", errInvalidSubscription, err))
 	}
 	if len(proxies) == 0 {
 		return p.failSubscription(sub, fmt.Errorf("%w: 未解析出有效节点", errInvalidSubscription))
@@ -95,27 +100,27 @@ func (p *subProcessor) run(url, reqType string, content []byte) (*model.Subscrip
 		node.Status = model.ProxyStatusPending
 	}
 	if err := p.proxyService.BatchCreateProxies(proxies); err != nil {
-		return p.failSubscription(sub, fmt.Errorf("节点入库失败: %w", err))
+		return sub, 0, rejected, fmt.Errorf("节点入库失败: %w", err)
 	}
 
 	// 6. 更新订阅状态为完成
 	sub.Status = model.SubscriptionStatusOK
 	if err := p.subscriptionManager.UpdateSubscriptionStatus(sub); err != nil {
-		return sub, 0, fmt.Errorf("更新订阅状态失败: %w", err)
+		return sub, 0, 0, fmt.Errorf("更新订阅状态失败: %w", err)
 	}
 
 	// 7. 触发自动化后续任务（测试、IP检测）
 	p.dispatchTasks(sub.ID, proxies)
 
-	return sub, len(proxies), nil
+	return sub, len(proxies), rejected, nil
 }
 
-func (p *subProcessor) failSubscription(sub *model.Subscription, cause error) (*model.Subscription, int, error) {
+func (p *subProcessor) failSubscription(sub *model.Subscription, cause error) (*model.Subscription, int, int, error) {
 	sub.Status = model.SubscriptionStatusInvalid
 	if err := p.subscriptionManager.UpdateSubscriptionStatus(sub); err != nil {
-		return sub, 0, fmt.Errorf("更新订阅状态失败: %w", err)
+		return sub, 0, 0, fmt.Errorf("更新订阅状态失败: %w", err)
 	}
-	return sub, 0, cause
+	return sub, 0, 0, cause
 }
 
 // dispatchTasks 统一分发节点测试和 IP 归属地检测任务
@@ -136,7 +141,7 @@ func (p *subProcessor) dispatchTasks(subID uint, proxies []*model.Proxy) {
 		if p.cfg != nil {
 			concurrent = p.cfg.Concurrent
 		}
-		log.Infoln("开始对订阅[ID:%d]进行延迟测试...", subID)
+		log.Infof("开始对订阅[ID:%d]进行延迟测试...", subID)
 		_ = p.proxyTester.TestProxies(&service.TestProxyRequest{TestNew: true, Concurrent: concurrent}, true)
 	}()
 
@@ -145,7 +150,7 @@ func (p *subProcessor) dispatchTasks(subID uint, proxies []*model.Proxy) {
 		if p.cfg == nil || !p.cfg.IPCheck.Enable {
 			return
 		}
-		log.Infoln("开始对订阅[ID:%d]进行 IP 归属地及流媒体检测...", subID)
+		log.Infof("开始对订阅[ID:%d]进行 IP 归属地及流媒体检测...", subID)
 		_ = p.ipDetectorService.BatchDetect(context.Background(), &service.BatchIPDetectorReq{
 			ProxyIDList:     ids,
 			Enabled:         true,
@@ -223,14 +228,14 @@ func CreateProxy(proxyService proxy.ProxyService, subscriptionManager proxy.Subs
 			go func() {
 				for batchIndex, u := range req.URLList {
 					if content, err := proc.download(u); err == nil {
-						subscription, count, err := proc.run(u, req.Type, content)
+						subscription, count, rejected, err := proc.run(u, req.Type, content)
 						if err != nil {
-							log.Errorln("批量订阅[%d]处理失败，error type: %T", batchIndex, err)
+							log.Errorf("批量订阅[%d]处理失败，error type: %T", batchIndex, err)
 						} else {
-							log.Infoln("批量订阅[%d][ID:%d]处理成功，共 %d 个节点", batchIndex, subscription.ID, count)
+							log.Infof("批量订阅[%d][ID:%d]处理成功，共 %d 个节点，跳过 %d 个", batchIndex, subscription.ID, count, rejected)
 						}
 					} else {
-						log.Errorln("批量订阅[%d]下载失败，error type: %T", batchIndex, err)
+						log.Errorf("批量订阅[%d]下载失败，error type: %T", batchIndex, err)
 					}
 				}
 			}()
@@ -239,17 +244,17 @@ func CreateProxy(proxyService proxy.ProxyService, subscriptionManager proxy.Subs
 		} else if req.URL != "" { // 分支 2: 单个 URL 导入 (同步)
 			content, err := proc.download(req.URL)
 			if err != nil {
-				log.Errorln("订阅下载失败，error type: %T", err)
+				log.Errorf("订阅下载失败，error type: %T", err)
 				writeCreateProxyFailure(c, createProxyDownloadStatus(err), "订阅下载失败")
 				return
 			}
-			sub, count, err := proc.run(req.URL, req.Type, content)
+			sub, count, rejected, err := proc.run(req.URL, req.Type, content)
 			if err != nil {
-				log.Errorln("订阅处理失败，error type: %T", err)
+				log.Errorf("订阅处理失败，error type: %T", err)
 				writeCreateProxyFailure(c, createProxyProcessingStatus(err), "订阅处理失败")
 				return
 			}
-			c.JSON(http.StatusOK, gin.H{"result": "success", "status_code": http.StatusOK, "subscription_id": sub.ID, "proxy_count": count})
+			c.JSON(http.StatusOK, gin.H{"result": "success", "status_code": http.StatusOK, "subscription_id": sub.ID, "proxy_count": count, "rejected_count": rejected})
 			return
 		} else if file, _, err := c.Request.FormFile("file"); err == nil { // 分支 3: 文件上传导入 (同步)
 			defer func(file multipart.File) {
@@ -265,13 +270,13 @@ func CreateProxy(proxyService proxy.ProxyService, subscriptionManager proxy.Subs
 				return
 			}
 			pseudoURL := util.MD5(string(content))[:20]
-			sub, count, err := proc.run(pseudoURL, req.Type, content)
+			sub, count, rejected, err := proc.run(pseudoURL, req.Type, content)
 			if err != nil {
-				log.Errorln("本地订阅处理失败，error type: %T", err)
+				log.Errorf("本地订阅处理失败，error type: %T", err)
 				writeCreateProxyFailure(c, createProxyProcessingStatus(err), "订阅处理失败")
 				return
 			}
-			c.JSON(http.StatusOK, gin.H{"result": "success", "status_code": http.StatusOK, "subscription_id": sub.ID, "proxy_count": count})
+			c.JSON(http.StatusOK, gin.H{"result": "success", "status_code": http.StatusOK, "subscription_id": sub.ID, "proxy_count": count, "rejected_count": rejected})
 			return
 		} else if !errors.Is(err, http.ErrMissingFile) {
 			status := http.StatusBadRequest

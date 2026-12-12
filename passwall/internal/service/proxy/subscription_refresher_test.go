@@ -4,17 +4,20 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"passwall/config"
+	"passwall/internal/adapter/parser"
 	"passwall/internal/model"
 	"passwall/internal/repository"
 	"passwall/internal/service/task"
 	"passwall/internal/util"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -79,8 +82,9 @@ func TestSubscriptionRefresherMarksInvalidOnDownloadFailure(t *testing.T) {
 }
 
 func TestSubscriptionRefresherDoesNotExposeCredentialURLs(t *testing.T) {
-	events := log.Subscribe()
-	defer log.UnSubscribe(events)
+	oldHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	defer log.StandardLogger().ReplaceHooks(oldHooks)
+	events := test.NewGlobal()
 	refresher := newSubscriptionRefresher(
 		&fakeSubscriptionStatusRepository{},
 		task.NewTaskManager(),
@@ -101,14 +105,10 @@ func TestSubscriptionRefresherDoesNotExposeCredentialURLs(t *testing.T) {
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "error-secret")
 	payloads := make([]string, 0, 3)
-	for len(payloads) < 3 {
-		select {
-		case event := <-events:
-			payloads = append(payloads, event.Payload)
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for refresh logs")
-		}
+	for _, event := range events.AllEntries() {
+		payloads = append(payloads, event.Message)
 	}
+	require.GreaterOrEqual(t, len(payloads), 3)
 	logs := strings.Join(payloads, "\n")
 	for _, secret := range []string{"password", "url-secret", "error-secret", "proxy-secret"} {
 		assert.NotContains(t, logs, secret)
@@ -289,21 +289,28 @@ func TestSubscriptionRefresherReturnsConflictWhenProxyWriteTaskIsActive(t *testi
 }
 
 type fakeSubscriptionStatusRepository struct {
+	mu sync.Mutex
 	repository.SubscriptionRepository
 	status  model.SubscriptionStatus
 	content string
 }
 
 func (r *fakeSubscriptionStatusRepository) FindByID(id uint) (*model.Subscription, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return &model.Subscription{ID: id, Status: r.status}, nil
 }
 
 func (r *fakeSubscriptionStatusRepository) UpdateStatus(subscription *model.Subscription) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.status = subscription.Status
 	return nil
 }
 
 func (r *fakeSubscriptionStatusRepository) UpdateStatusAndContent(subscription *model.Subscription) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.status = subscription.Status
 	r.content = subscription.Content
 	return nil
@@ -735,4 +742,38 @@ func TestSubscriptionRefresherRefreshOneRemovesCompletedTask(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Empty(t, taskManager.GetAllStatus())
+}
+
+func TestRefreshQuarantinesBadIdentityAndKeepsSnapshot(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		content     string
+		dbErr       error
+		wantCreated int
+		wantStatus  model.SubscriptionStatus
+		wantErr     bool
+	}{
+		{"mixed", "trojan://bad%FF@example.test:443#bad\ntrojan://good@example.test:443#ok\ntrojan://bad%00@example.test:443#nul", nil, 1, model.SubscriptionStatusOK, false},
+		{"discarded URL", "trojan://bad@example.test:bad#bad\ntrojan://good@example.test:443#ok", nil, 1, model.SubscriptionStatusOK, false},
+		{"bad token", "tuic://bad%FFtoken@example.test:443#bad\ntrojan://good@example.test:443#ok", nil, 1, model.SubscriptionStatusOK, false},
+		{"invalid", "trojan://bad%FF@example.test:443#bad", nil, 0, model.SubscriptionStatusInvalid, true},
+		{"lookup", "trojan://good@example.test:443#ok", errors.New("database error"), 0, model.SubscriptionStatusOK, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			subs := &fakeSubscriptionStatusRepository{status: model.SubscriptionStatusOK, content: "old snapshot"}
+			nodes := &fakeProxySyncRepository{findErr: tt.dbErr}
+			syncer := newProxySyncer(&fakeParserFactory{parser: parser.NewShareURLParser()}, nodes)
+			refresher := newSubscriptionRefresher(subs, task.NewTaskManager(), nil, nil, syncer,
+				func(context.Context, string, *util.DownloadOptions) ([]byte, error) { return []byte(tt.content), nil })
+			sub := &model.Subscription{ID: 103, URL: "https://example.test/sub", Content: subs.content, Status: subs.status}
+			err := refresher.RefreshOne(context.Background(), sub, nil)
+			require.Equal(t, tt.wantErr, err != nil)
+			require.Len(t, nodes.created, tt.wantCreated)
+			if tt.wantCreated > 0 {
+				require.Equal(t, "good", nodes.created[0].Password)
+			}
+			require.Equal(t, tt.wantStatus, subs.status)
+			require.Equal(t, "old snapshot", subs.content)
+		})
+	}
 }

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 
 	"passwall/internal/model"
 	"passwall/internal/util"
@@ -75,6 +75,72 @@ func (f *DefaultParserFactory) AutoDetectParser(content []byte) (Parser, error) 
 	return nil, errors.New("no suitable parser found for the content")
 }
 
+type rejectedEntry struct {
+	index  int
+	field  string
+	reason string
+}
+
+type rejectedEntries []rejectedEntry
+
+func (r rejectedEntries) Error() string { return fmt.Sprintf("rejected %d nodes", len(r)) }
+
+type proxyList struct {
+	nodes    []*model.Proxy
+	rejected rejectedEntries
+}
+
+func (l *proxyList) add(index int, cfg map[string]any) {
+	// JSON encoding would silently replace invalid UTF-8 in credentials.
+	if field := invalidField(cfg); field != "" {
+		l.rejected = append(l.rejected, rejectedEntry{index, field, "invalid_text"})
+		return
+	}
+	node, err := parseProxies(cfg)
+	if err != nil {
+		l.rejected = append(l.rejected, rejectedEntry{index, "node", "invalid_config"})
+		return
+	}
+	l.nodes = append(l.nodes, node)
+}
+
+func (l *proxyList) result() ([]*model.Proxy, error) {
+	if len(l.rejected) > 0 {
+		return l.nodes, l.rejected
+	}
+	return l.nodes, nil
+}
+
+func invalidField(cfg map[string]any) string {
+	for _, field := range []string{"name", "type", "server", "username", "password", "token", "uuid", "auth_str", "auth-str", "auth", "psk", "private-key", "public-key", "pre-shared-key"} {
+		if value, ok := cfg[field].(string); ok && !model.ValidText(value) {
+			return field
+		}
+	}
+	return ""
+}
+
+// ParseForStorage shares the final check before deduplication, lookup and insert.
+func ParseForStorage(p Parser, content []byte, subscriptionID uint) ([]*model.Proxy, int, error) {
+	nodes, err := p.Parse(content)
+	var rejected rejectedEntries
+	if err != nil && !errors.As(err, &rejected) {
+		return nil, 0, err
+	}
+	valid := nodes[:0]
+	for index, node := range nodes {
+		if node == nil || !model.ValidText(node.Name, string(node.Type), node.Domain, node.Password, node.Config) {
+			rejected = append(rejected, rejectedEntry{index + 1, "node", "invalid_text"})
+			continue
+		}
+		valid = append(valid, node)
+	}
+	for _, entry := range rejected {
+		log.Warnf("订阅[ID:%d] 跳过节点 #%d field=%s reason=%s", subscriptionID, entry.index, entry.field, entry.reason)
+	}
+	return valid, len(rejected), nil
+}
+
 func parseProxies(proxy map[string]any) (*model.Proxy, error) {
 	singleProxy := model.Proxy{}
 	name, err := requiredString(proxy, "name")
@@ -101,7 +167,7 @@ func parseProxies(proxy map[string]any) (*model.Proxy, error) {
 	case string:
 		port, err := strconv.Atoi(portValue)
 		if err != nil {
-			return nil, fmt.Errorf("解析端口错误: %v", err)
+			return nil, fmt.Errorf("解析端口错误: %T", err)
 		}
 		singleProxy.Port = port
 	case nil:
@@ -111,8 +177,8 @@ func parseProxies(proxy map[string]any) (*model.Proxy, error) {
 	}
 
 	if err := util.ValidateByType(singleProxy.Type, proxy); err != nil {
-		log.Errorln("校验代理配置失败，error type: %T", err)
-		return nil, fmt.Errorf("校验代理配置失败: %v", err)
+		log.Errorf("校验代理配置失败，error type: %T", err)
+		return nil, fmt.Errorf("校验代理配置失败: %T", err)
 	}
 
 	// fixme 特化处理一下:[ proxy 'h2-opts.path' expected type 'string', got unconvertible type '[]interface {}'" ]
@@ -131,7 +197,7 @@ func parseProxies(proxy map[string]any) (*model.Proxy, error) {
 					h2opts["path"] = pathValue[0]
 				}
 			default:
-				log.Errorln("不支持的h2-opts.path类型: %T", h2opts["path"])
+				log.Errorf("不支持的h2-opts.path类型: %T", h2opts["path"])
 			}
 		}
 	}
@@ -148,7 +214,7 @@ func parseProxies(proxy map[string]any) (*model.Proxy, error) {
 	// 整个proxy是一个map，需要转换成json格式
 	jsonData, err := json.Marshal(proxy)
 	if err != nil {
-		err = fmt.Errorf("marshal proxy error: %v", err)
+		err = fmt.Errorf("marshal proxy error: %T", err)
 		return nil, err
 	}
 
@@ -172,7 +238,7 @@ func normalizeHysteriaSpeedField(proxy map[string]any, field string, defaultZero
 
 	normalized, ok := normalizeHysteriaSpeedValue(value, defaultZero)
 	if !ok {
-		log.Errorln("不支持的hysteria.%s类型: %T", field, value)
+		log.Errorf("不支持的hysteria.%s类型: %T", field, value)
 		return
 	}
 	proxy[field] = normalized

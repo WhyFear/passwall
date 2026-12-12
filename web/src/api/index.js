@@ -40,7 +40,7 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use((response) => {
   return response.data;
 }, (error) => {
-  console.error('API请求错误:', error);
+  console.error('API请求错误', error.response?.status, error.code);
 
   // 如果响应状态码是401（未授权），可能是token无效或过期
   if (error.response && error.response.status === 401) {

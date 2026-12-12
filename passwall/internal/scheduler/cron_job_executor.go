@@ -2,8 +2,10 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"passwall/config"
 	"passwall/internal/model"
@@ -13,10 +15,11 @@ import (
 	"passwall/internal/service/task"
 	"passwall/internal/util"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type cronJobExecutor struct {
+	retryTimeout    time.Duration
 	taskManager     task.TaskManager
 	proxyTester     proxy.Tester
 	proxyService    proxy.ProxyService
@@ -31,6 +34,7 @@ func newCronJobExecutor(
 	ipDetectService service.IPDetectorService,
 ) *cronJobExecutor {
 	return &cronJobExecutor{
+		retryTimeout:    15 * time.Minute,
 		taskManager:     taskManager,
 		proxyTester:     proxyTester,
 		proxyService:    proxyService,
@@ -39,108 +43,180 @@ func newCronJobExecutor(
 	}
 }
 
-func (e *cronJobExecutor) Execute(job config.CronJob) {
-	log.Infoln("Executing job: %s", job.Name)
-	defer e.recoverJob(job)
-
-	ctx := context.Background()
-	e.executeProxyTest(ctx, job)
-	e.executeAutoBan(ctx, job)
-	if !e.executeIPCheck(job) {
-		return
-	}
-	e.executeWebhooks(job)
-	log.Infoln("Job '%s' finished execution.", job.Name)
+type jobResult struct {
+	Status   string                   `json:"status"`
+	Steps    map[task.TaskType]string `json:"steps"`
+	Retried  bool                     `json:"retried"`
+	Banned   int64                    `json:"banned"`
+	Webhooks []util.WebhookResult     `json:"webhooks,omitempty"`
 }
 
-func (e *cronJobExecutor) recoverJob(job config.CronJob) {
-	if r := recover(); r == nil {
-		return
-	} else {
-		log.Infoln("Job %s panic: %v", job.Name, r)
-	}
-}
-
-func (e *cronJobExecutor) executeProxyTest(ctx context.Context, job config.CronJob) {
-	if !job.TestProxy.Enable {
-		return
-	}
-	log.Infoln("Job '%s': Start to test proxy.", job.Name)
-	testRequest := &proxy.TestRequest{
-		Filters:    buildProxyFilter(job.TestProxy.Status),
-		Concurrent: withDefault(job.TestProxy.Concurrent, 5),
-	}
-	if err := e.proxyTester.TestProxies(ctx, testRequest, false); err != nil {
-		log.Errorln("Job '%s': Failed to execute proxy testing: %v", job.Name, err)
+func stepStatus(err error) string {
+	var batch *task.BatchError
+	switch {
+	case err == nil:
+		return "success"
+	case task.IsConflictError(err):
+		return "conflict"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "canceled"
+	case errors.As(err, &batch) && batch.Failed+batch.Skipped < batch.Total:
+		return "partial"
+	default:
+		return "failed"
 	}
 }
 
-func (e *cronJobExecutor) executeAutoBan(ctx context.Context, job config.CronJob) {
-	if !job.AutoBan.Enable {
+func (e *cronJobExecutor) Execute(ctx context.Context, job config.CronJob) (result jobResult) {
+	result.Steps = make(map[task.TaskType]string)
+	var current task.TaskType
+	defer func() {
+		if r := recover(); r != nil {
+			result.Status = "failed"
+			if current != "" {
+				result.Steps[current] = "failed"
+			}
+			log.Errorf("Job %q panic: %T", job.Name, r)
+		}
+		log.Infof("Job %q status=%s steps=%v retried=%t banned=%d", job.Name, result.Status, result.Steps, result.Retried, result.Banned)
+	}()
+	// Keep the wait inside cron's SkipIfStillRunning guard. Only the blocked step is retried.
+	attempt := func(kind task.TaskType, fn func() error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := fn()
+		if !task.IsConflictError(err) || result.Retried {
+			return err
+		}
+		log.Warnf("Job %q waiting for %s", job.Name, kind)
+		wait, cancel := context.WithTimeout(ctx, e.retryTimeout)
+		defer cancel()
+		if waitErr := e.taskManager.WaitForAccess(wait, task.GlobalSpec(kind, 0)); waitErr != nil {
+			if errors.Is(waitErr, context.DeadlineExceeded) {
+				return err
+			}
+			return waitErr
+		}
+		result.Retried = true
+		return fn()
+	}
+	succeeded := func(err error) bool {
+		result.Status = stepStatus(err)
+		result.Steps[current] = result.Status
+		current = ""
+		return result.Status == "success"
+	}
+	if job.TestProxy.Enable {
+		current = task.TaskTypeSpeedTest
+		err := attempt(current, func() error {
+			return e.proxyTester.TestProxies(ctx, &proxy.TestRequest{
+				Filters:    buildProxyFilter(job.TestProxy.Status),
+				Concurrent: withDefault(job.TestProxy.Concurrent, 5),
+			}, false)
+		})
+		if !succeeded(err) {
+			// Local skips add no history. The ban job still uses the existing window for every node.
+			var batch *task.BatchError
+			if !errors.As(err, &batch) || batch.Failed != 0 || batch.Skipped == 0 {
+				return
+			}
+		}
+	}
+	if job.AutoBan.Enable {
+		current = task.TaskTypeBanProxy
+		err := attempt(current, func() error {
+			var err error
+			result.Banned, err = e.proxyService.BanProxy(ctx, proxy.BanProxyReq{
+				SuccessRateThreshold:   job.AutoBan.SuccessRateThreshold,
+				DownloadSpeedThreshold: job.AutoBan.DownloadSpeedThreshold,
+				UploadSpeedThreshold:   job.AutoBan.UploadSpeedThreshold,
+				PingThreshold:          job.AutoBan.PingThreshold,
+				TestTimes:              withDefault(job.AutoBan.TestTimes, 5),
+			})
+			return err
+		})
+		if !succeeded(err) {
+			return
+		}
+	}
+	if job.IPCheck.Enable {
+		current = task.TaskTypeCheckIp
+		if !succeeded(e.executeIPCheck(ctx, job.IPCheck, attempt)) {
+			return
+		}
+	}
+	if status := result.Steps[task.TaskTypeSpeedTest]; status != "" && status != "success" {
+		result.Status = status
 		return
 	}
-	log.Infoln("Job '%s': Start to ban proxy.", job.Name)
-	serviceReq := proxy.BanProxyReq{
-		SuccessRateThreshold:   job.AutoBan.SuccessRateThreshold,
-		DownloadSpeedThreshold: job.AutoBan.DownloadSpeedThreshold,
-		UploadSpeedThreshold:   job.AutoBan.UploadSpeedThreshold,
-		PingThreshold:          job.AutoBan.PingThreshold,
-		TestTimes:              withDefault(job.AutoBan.TestTimes, 5),
+	failed := 0
+	for j, hook := range job.Webhook {
+		if ctx.Err() != nil {
+			break
+		}
+		receipt := e.webhookClient.Send(ctx, hook, nil)
+		receipt.Target = j + 1
+		result.Webhooks = append(result.Webhooks, receipt)
+		log.Infof("Job %q webhook #%d stage=%s http_status=%d", job.Name, receipt.Target, receipt.Stage, receipt.Status)
+		if !receipt.Success() {
+			failed++
+		}
 	}
-	if err := e.proxyService.BanProxy(ctx, serviceReq); err != nil {
-		log.Errorln("Job '%s': Failed to ban proxy: %v", job.Name, err)
+	result.Status = "success"
+	if ctx.Err() != nil {
+		result.Status = "canceled"
+	} else if failed > 0 {
+		result.Status = stepStatus(&task.BatchError{Failed: failed, Total: len(job.Webhook)})
 	}
+	return
 }
 
-func (e *cronJobExecutor) executeIPCheck(job config.CronJob) bool {
-	if !job.IPCheck.Enable {
-		return true
+func (e *cronJobExecutor) executeIPCheck(ctx context.Context, cfg config.IPCheckConfig, attempt func(task.TaskType, func() error) error) error {
+	var since time.Time
+	if !cfg.Refresh {
+		since = time.Now().Add(-24 * time.Hour)
 	}
-	log.Infoln("Job '%s': Start to check ip quality.", job.Name)
+	var failures task.BatchError
 	for afterID := uint(0); ; {
-		proxyIDs, err := e.proxyService.GetProxyIDsAfter(afterID, schedulerBatchSize)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		ids, err := e.proxyService.GetProxyIDsAfter(afterID, schedulerBatchSize, since)
 		if err != nil {
-			log.Errorln("Job '%s': Failed to get proxies: %v", job.Name, err)
-			return true
+			return err
 		}
-		if len(proxyIDs) == 0 {
-			return true
+		if len(ids) == 0 {
+			break
 		}
-		err = e.ipDetectService.BatchDetect(context.Background(), &service.BatchIPDetectorReq{
-			ProxyIDList:     proxyIDs,
-			Enabled:         true,
-			IPInfoEnable:    job.IPCheck.IPInfo.Enable,
-			APPUnlockEnable: job.IPCheck.AppUnlock.Enable,
-			Refresh:         job.IPCheck.Refresh,
-			Concurrent:      job.IPCheck.Concurrent,
+		var attempted int
+		err = attempt(task.TaskTypeCheckIp, func() error {
+			var detectErr error
+			attempted, detectErr = e.ipDetectService.DetectScheduled(ctx, &service.BatchIPDetectorReq{
+				ProxyIDList: ids, Enabled: true, IPInfoEnable: cfg.IPInfo.Enable, APPUnlockEnable: cfg.AppUnlock.Enable,
+				Refresh: cfg.Refresh, Concurrent: cfg.Concurrent,
+			})
+			return detectErr
 		})
 		if err != nil {
-			if task.IsConflictError(err) {
-				log.Warnln("Job '%s': IP detection skipped because another task holds a conflicting resource", job.Name)
-				return false
+			var batch *task.BatchError
+			if !errors.As(err, &batch) {
+				return err
 			}
-			log.Errorln("Job '%s': Failed to detect ip quality: %v", job.Name, err)
-			return true
+			failures.Failed += batch.Failed
+			failures.Total += batch.Total
+		} else {
+			failures.Total += attempted
 		}
-		if len(proxyIDs) < schedulerBatchSize {
-			return true
+		if len(ids) < schedulerBatchSize {
+			break
 		}
-		afterID = proxyIDs[len(proxyIDs)-1]
+		afterID = ids[len(ids)-1]
 	}
-}
-
-func (e *cronJobExecutor) executeWebhooks(job config.CronJob) {
-	if len(job.Webhook) == 0 {
-		return
+	if failures.Failed > 0 {
+		return &failures
 	}
-	log.Infoln("Job '%s': Start to send webhook.", job.Name)
-	if errs := e.webhookClient.ExecuteWebhooks(job.Webhook, nil); len(errs) > 0 {
-		for _, err := range errs {
-			log.Errorln("Webhook execution failed, error type: %T", err)
-		}
-		return
-	}
-	log.Infoln("Job '%s': All webhooks executed successfully", job.Name)
+	return nil
 }
 
 func buildProxyFilter(statusText string) *repository.NodeFilter {
@@ -152,7 +228,7 @@ func buildProxyFilter(statusText string) *repository.NodeFilter {
 	for _, statusStr := range statusStrList {
 		status, err := strconv.Atoi(statusStr)
 		if err != nil {
-			log.Errorln("Failed to convert status string to int: %v", err)
+			log.Errorf("Failed to convert status string to int: %T", err)
 			continue
 		}
 		statusList = append(statusList, model.ProxyStatus(status))

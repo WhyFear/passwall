@@ -7,7 +7,7 @@ import (
 	"passwall/internal/util"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
 
@@ -20,7 +20,7 @@ func NewDBIPRiskDetector() IPInfo {
 
 func (i *DBIPRiskDetector) Detect(ctx context.Context, ipProxy *model.IPProxy) (*IPInfoResult, error) {
 	if ipProxy == nil || ipProxy.ProxyClient == nil {
-		log.Errorln("DBIPRiskDetector Detect error: ipProxy is nil")
+		log.Errorf("DBIPRiskDetector Detect error: ipProxy is nil")
 		return nil, errors.New("ipProxy is nil")
 	}
 	resp, err := util.GetUrlWithContext(ctx, ipProxy.ProxyClient, "https://db-ip.com/demo/home.php?s="+ipProxy.IP)

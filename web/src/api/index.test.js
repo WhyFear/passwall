@@ -47,6 +47,13 @@ describe('api client', () => {
     errorSpy.mockRestore();
   });
 
+  test('keeps credentials out of failed request logs', async () => {
+    const reject = mockResponseUse.mock.calls[0][1];
+    const error = {config: {headers: {Authorization: 'private-token'}}, response: {status: 422}};
+    await expect(reject(error)).rejects.toBe(error);
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('private-token');
+  });
+
   test('uses configured API base URL', () => {
     const config = require('../config').default;
 

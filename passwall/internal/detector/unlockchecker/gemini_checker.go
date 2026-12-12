@@ -6,7 +6,7 @@ import (
 	"passwall/internal/model"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type GeminiChecker struct {
@@ -21,7 +21,7 @@ func (c *GeminiChecker) Check(ctx context.Context, ipProxy *model.IPProxy) *Chec
 		return canceledCheckResult(Gemini)
 	}
 	if ipProxy == nil || ipProxy.ProxyClient == nil {
-		log.Errorln("GeminiUnlockCheck IPCheck error: ipProxy is nil")
+		log.Errorf("GeminiUnlockCheck IPCheck error: ipProxy is nil")
 		return &CheckResult{
 			APPName: Gemini,
 			Status:  CheckStatusFail,

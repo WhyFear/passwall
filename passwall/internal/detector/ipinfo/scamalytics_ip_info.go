@@ -7,7 +7,7 @@ import (
 	"passwall/internal/model"
 	"passwall/internal/util"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
 
@@ -23,7 +23,7 @@ func NewScamalyticsRiskDetector(cfg config.Scamalytics) IPInfo {
 
 func (s *ScamalyticsRiskDetector) Detect(ctx context.Context, ipProxy *model.IPProxy) (*IPInfoResult, error) {
 	if ipProxy == nil || ipProxy.ProxyClient == nil {
-		log.Errorln("ScamalyticsRiskDetector Detect error: ipProxy is nil")
+		log.Errorf("ScamalyticsRiskDetector Detect error: ipProxy is nil")
 		return nil, errors.New("ipProxy is nil")
 	}
 
@@ -33,7 +33,7 @@ func (s *ScamalyticsRiskDetector) Detect(ctx context.Context, ipProxy *model.IPP
 		// 使用付费API
 		apiURL = s.Config.Host + "/" + s.Config.User + "?key=" + s.Config.APIKey + "&ip=" + ipProxy.IP
 	} else {
-		log.Warnln("ScamalyticsRiskDetector Detect warn: user or apiKey is empty")
+		log.Warnf("ScamalyticsRiskDetector Detect warn: user or apiKey is empty")
 		return &IPInfoResult{
 			Detector: DetectorScamalytics,
 			Risk: RiskResult{
@@ -47,7 +47,7 @@ func (s *ScamalyticsRiskDetector) Detect(ctx context.Context, ipProxy *model.IPP
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		log.Warnln("ScamalyticsRiskDetector Detect error: %v", err)
+		log.Warnf("ScamalyticsRiskDetector Detect error: %T", err)
 		return &IPInfoResult{
 			Detector: DetectorScamalytics,
 			Risk: RiskResult{

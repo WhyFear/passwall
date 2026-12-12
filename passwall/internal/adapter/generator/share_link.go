@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 
 	"passwall/internal/model"
 	"passwall/internal/util"
@@ -53,11 +53,11 @@ func generateShareLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析代理配置失败: %v", err)
+		return "", fmt.Errorf("解析代理配置失败: %T", err)
 	}
 	if err = util.ValidateByType(proxy.Type, config); err != nil {
-		log.Warnln("代理配置验证失败: %v, domain=%v, port=%v", err, proxy.Domain, proxy.Port)
-		return "", fmt.Errorf("代理配置验证失败: %v", err)
+		log.Warnf("代理配置验证失败[代理ID:%d]: %T", proxy.ID, err)
+		return "", fmt.Errorf("代理配置验证失败: %T", err)
 	}
 
 	// 实现参考：https://github1s.com/clash-verge-rev/clash-verge-rev/blob/dev/src/utils/uri-parser.ts
@@ -97,7 +97,7 @@ func generateHttpLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析Http config配置失败: %v", err)
+		return "", fmt.Errorf("解析Http config配置失败: %T", err)
 	}
 
 	// 构建基本链接
@@ -149,7 +149,7 @@ func generateHttpLink(proxy *model.Proxy) (string, error) {
 	// 构建URL
 	urlObj, err := url.Parse(link)
 	if err != nil {
-		log.Errorln("解析URL失败: %v", err.Error())
+		log.Errorf("解析URL失败[代理ID:%d]: %T", proxy.ID, err)
 		return "", err
 	}
 
@@ -182,7 +182,7 @@ func generateAnyTLSLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析anytls config配置失败: %v", err)
+		return "", fmt.Errorf("解析anytls config配置失败: %T", err)
 	}
 
 	password, ok := config["password"].(string)
@@ -209,7 +209,7 @@ func generateAnyTLSLink(proxy *model.Proxy) (string, error) {
 	// 构建URL
 	urlObj, err := url.Parse(link)
 	if err != nil {
-		log.Errorln("解析URL失败: %v", err.Error())
+		log.Errorf("解析URL失败[代理ID:%d]: %T", proxy.ID, err)
 		return "", err
 	}
 
@@ -241,7 +241,7 @@ func generateTrojanLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析Trojan config配置失败: %v", err)
+		return "", fmt.Errorf("解析Trojan config配置失败: %T", err)
 	}
 
 	password, ok := config["password"].(string)
@@ -327,7 +327,7 @@ func generateTrojanLink(proxy *model.Proxy) (string, error) {
 	// 构建URL
 	urlObj, err := url.Parse(link)
 	if err != nil {
-		log.Errorln("解析URL失败: %v", err.Error())
+		log.Errorf("解析URL失败[代理ID:%d]: %T", proxy.ID, err)
 		return "", err
 	}
 
@@ -361,7 +361,7 @@ func generateVMessLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析VMess config配置失败: %v", err)
+		return "", fmt.Errorf("解析VMess config配置失败: %T", err)
 	}
 	obj := map[string]any{
 		"v":    "2",
@@ -392,7 +392,7 @@ func generateVLessLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析VLess config配置失败: %v", err)
+		return "", fmt.Errorf("解析VLess config配置失败: %T", err)
 	}
 
 	uuid := config["uuid"].(string)
@@ -539,7 +539,7 @@ func generateVLessLink(proxy *model.Proxy) (string, error) {
 	link := fmt.Sprintf("vless://%s@%s:%d", uuid, proxy.Domain, port)
 	urlObj, err := url.Parse(link)
 	if err != nil {
-		log.Errorln("解析URL失败: %v", err.Error())
+		log.Errorf("解析URL失败[代理ID:%d]: %T", proxy.ID, err)
 		return "", err
 	}
 	q := urlObj.Query()
@@ -569,7 +569,7 @@ func generateSSLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析SS config配置失败: %v", err)
+		return "", fmt.Errorf("解析SS config配置失败: %T", err)
 	}
 
 	cipher, ok := config["cipher"].(string)
@@ -671,7 +671,7 @@ func generateSSRLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析SSR config配置失败: %v", err)
+		return "", fmt.Errorf("解析SSR config配置失败: %T", err)
 	}
 
 	// 获取必要参数
@@ -748,7 +748,7 @@ func generateHysteria2Link(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析Hysteria2 config配置失败: %v", err)
+		return "", fmt.Errorf("解析Hysteria2 config配置失败: %T", err)
 	}
 
 	password, ok := config["password"].(string)
@@ -799,7 +799,7 @@ func generateHysteria2Link(proxy *model.Proxy) (string, error) {
 	// 构建URL
 	urlObj, err := url.Parse(link)
 	if err != nil {
-		log.Errorln("解析URL失败: %v", err.Error())
+		log.Errorf("解析URL失败[代理ID:%d]: %T", proxy.ID, err)
 		return "", err
 	}
 
@@ -831,7 +831,7 @@ func generateHysteriaLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析Hysteria config配置失败: %v", err)
+		return "", fmt.Errorf("解析Hysteria config配置失败: %T", err)
 	}
 
 	// 构建基本链接
@@ -930,7 +930,7 @@ func generateHysteriaLink(proxy *model.Proxy) (string, error) {
 	// 构建URL
 	urlObj, err := url.Parse(link)
 	if err != nil {
-		log.Errorln("解析URL失败: %v", err.Error())
+		log.Errorf("解析URL失败[代理ID:%d]: %T", proxy.ID, err)
 		return "", err
 	}
 
@@ -962,7 +962,7 @@ func generateTuicLink(proxy *model.Proxy) (string, error) {
 	var config map[string]any
 	err := json.Unmarshal([]byte(proxy.Config), &config)
 	if err != nil {
-		return "", fmt.Errorf("解析TUIC config配置失败: %v", err)
+		return "", fmt.Errorf("解析TUIC config配置失败: %T", err)
 	}
 
 	uuid, ok := config["uuid"].(string)
@@ -1062,7 +1062,7 @@ func generateTuicLink(proxy *model.Proxy) (string, error) {
 	// 构建URL
 	urlObj, err := url.Parse(link)
 	if err != nil {
-		log.Errorln("解析URL失败: %v", err.Error())
+		log.Errorf("解析URL失败[代理ID:%d]: %T", proxy.ID, err)
 		return "", err
 	}
 

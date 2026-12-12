@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 type TikTokUnlockCheck struct {
@@ -22,7 +22,7 @@ func (t *TikTokUnlockCheck) Check(ctx context.Context, ipProxy *model.IPProxy) *
 		return canceledCheckResult(TikTok)
 	}
 	if ipProxy == nil || ipProxy.ProxyClient == nil {
-		log.Errorln("TikTokUnlockCheck IPCheck error: ipProxy is nil")
+		log.Errorf("TikTokUnlockCheck IPCheck error: ipProxy is nil")
 		return &CheckResult{
 			APPName: TikTok,
 			Status:  CheckStatusFail,

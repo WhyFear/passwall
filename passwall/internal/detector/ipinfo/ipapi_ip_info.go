@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
 
@@ -21,7 +21,7 @@ func NewIPAPIRiskDetector() IPInfo {
 
 func (i *IPAPIRiskDetector) Detect(ctx context.Context, ipProxy *model.IPProxy) (*IPInfoResult, error) {
 	if ipProxy == nil || ipProxy.ProxyClient == nil {
-		log.Errorln("IPAPIRiskDetector Detect error: ipProxy is nil")
+		log.Errorf("IPAPIRiskDetector Detect error: ipProxy is nil")
 		return nil, errors.New("ipProxy is nil")
 	}
 
@@ -72,7 +72,7 @@ func (i *IPAPIRiskDetector) Detect(ctx context.Context, ipProxy *model.IPProxy) 
 	if len(scoreString) > 0 {
 		score, err = strconv.ParseFloat(scoreString, 64)
 		if err != nil {
-			log.Warnln("IPAPIRiskDetector Detect Atoi error: %v", err)
+			log.Warnf("IPAPIRiskDetector Detect Atoi error: %T", err)
 		}
 	}
 	// 提取国家代码

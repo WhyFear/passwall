@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 )
 
@@ -48,7 +48,7 @@ var ipServices = []IPService{
 // GetProxyIPWithContext 从多个服务获取代理IP地址，并响应调用方取消
 func GetProxyIPWithContext(ctx context.Context, proxyClient *http.Client) (*IPBaseInfo, error) {
 	if proxyClient == nil {
-		log.Errorln("GetProxyIP error: proxyClient is nil")
+		log.Errorf("GetProxyIP error: proxyClient is nil")
 		return nil, errors.New("proxyClient is nil")
 	}
 	if ctx == nil {
@@ -66,11 +66,11 @@ func GetProxyIPWithContext(ctx context.Context, proxyClient *http.Client) (*IPBa
 			defer wg.Done()
 			resp, err := util.GetUrlWithContext(ctx, proxyClient, svc.URL)
 			if err != nil {
-				log.Debugln("IP服务 %s 获取IP失败: %v", svc.Name, err)
+				log.Debugf("IP服务 %s 获取IP失败: %T", svc.Name, err)
 				return
 			}
 			ipStr := getIPAddress(resp, svc.Format)
-			log.Debugln("IP服务 %s 获取IP成功: %s", svc.Name, ipStr)
+			log.Debugf("IP服务 %s 获取IP成功", svc.Name)
 			results <- ipStr
 		}(service)
 	}

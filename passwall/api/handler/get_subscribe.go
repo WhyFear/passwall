@@ -12,7 +12,7 @@ import (
 	"passwall/internal/adapter/generator"
 
 	"github.com/gin-gonic/gin"
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -43,7 +43,7 @@ func GetSubscribe(proxyService proxy.ProxyService, generatorFactory generator.Ge
 		// 解析请求参数
 		var req SubscribeReq
 		if err := c.ShouldBindQuery(&req); err != nil {
-			log.Errorln("解析订阅请求参数失败，error type: %T", err)
+			log.Errorf("解析订阅请求参数失败，error type: %T", err)
 			c.JSON(http.StatusBadRequest, gin.H{
 				"result":      "fail",
 				"status_code": http.StatusBadRequest,
@@ -84,7 +84,7 @@ func GenerateSubscribeContent(req SubscribeReq, proxyService proxy.ProxyService,
 	if id > 0 {
 		singleProxy, err := proxyService.GetProxyByID(uint(id))
 		if err != nil {
-			log.Infoln(ErrNoProxiesFound)
+			log.Infof(ErrNoProxiesFound)
 			return []byte(""), nil
 		}
 		proxies = append(proxies, singleProxy)
@@ -96,12 +96,12 @@ func GenerateSubscribeContent(req SubscribeReq, proxyService proxy.ProxyService,
 
 		proxies, _, err = proxyService.GetProxiesByFilters(filters, req.Sort, req.SortOrder, 1, limit)
 		if err != nil {
-			log.Errorln("查询订阅代理失败，error type: %T", err)
+			log.Errorf("查询订阅代理失败，error type: %T", err)
 			return nil, fmt.Errorf("Failed to query proxies")
 		}
 
 		if len(proxies) == 0 {
-			log.Infoln(ErrNoProxiesFound)
+			log.Infof(ErrNoProxiesFound)
 			return []byte(""), nil
 		}
 	}
@@ -116,7 +116,7 @@ func GenerateSubscribeContent(req SubscribeReq, proxyService proxy.ProxyService,
 		runtimeProxy.Name = storedProxy.RuntimeName(index)
 		if subType == SubscribeTypeClash {
 			if err := updateProxyConfigName(&runtimeProxy); err != nil {
-				log.Errorln("%s，proxy ID: %v，error type: %T", ErrConfigUpdate, storedProxy.ID, err)
+				log.Errorf("%s，proxy ID: %v，error type: %T", ErrConfigUpdate, storedProxy.ID, err)
 				continue
 			}
 		}
@@ -125,17 +125,17 @@ func GenerateSubscribeContent(req SubscribeReq, proxyService proxy.ProxyService,
 
 	subscribeGenerator, err := generatorFactory.GetGenerator(subType)
 	if err != nil {
-		log.Errorln("不支持的订阅类型: %v", subType)
+		log.Errorf("不支持的订阅类型")
 		return nil, fmt.Errorf("Unsupported subscription type: %s", subType)
 	}
 
 	content, err := subscribeGenerator.Generate(runtimeProxies)
 	if err != nil {
-		log.Errorln("生成订阅内容失败，error type: %T", err)
+		log.Errorf("生成订阅内容失败，error type: %T", err)
 		return nil, err
 	}
 
-	log.Infoln("成功生成订阅，类型: %s，代理数量: %d", subType, len(runtimeProxies))
+	log.Infof("成功生成订阅，类型: %s，代理数量: %d", subType, len(runtimeProxies))
 	return content, nil
 }
 

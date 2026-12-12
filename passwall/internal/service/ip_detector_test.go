@@ -16,7 +16,8 @@ import (
 	"passwall/internal/repository"
 	"passwall/internal/service/task"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -120,7 +121,7 @@ func TestIPDetectorBatchDetectCancellationStopsPendingDetects(t *testing.T) {
 
 	select {
 	case err := <-done:
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
 		t.Fatal("batch detect did not finish after cancellation")
 	}
@@ -150,8 +151,9 @@ func TestIPDetectorBatchDetectUsesDefaultConcurrency(t *testing.T) {
 
 func TestIPDetectorBatchDetectContinuesAfterNodeFailure(t *testing.T) {
 	const failure = "log-storm-sentinel"
-	events := log.Subscribe()
-	defer log.UnSubscribe(events)
+	oldHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	defer log.StandardLogger().ReplaceHooks(oldHooks)
+	events := test.NewGlobal()
 	taskManager := task.NewTaskManager()
 	var calls atomic.Int32
 	detectorService := ipDetectorImpl{
@@ -168,29 +170,19 @@ func TestIPDetectorBatchDetectContinuesAfterNodeFailure(t *testing.T) {
 		Concurrent:  1,
 	})
 
-	require.NoError(t, err)
+	require.EqualError(t, err, "3 of 3 operations failed")
 	assert.Equal(t, int32(3), calls.Load())
 	assert.Nil(t, taskManager.GetStatus(task.TaskTypeCheckIp))
 
-	var related []log.Event
-	for {
-		select {
-		case event := <-events:
-			if strings.Contains(event.Payload, failure) {
-				related = append(related, event)
-			}
-			if strings.Contains(event.Payload, failure) && strings.Contains(event.Payload, "failure(s)") {
-				goto collected
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for batch failure summary")
+	var related int
+	for _, event := range events.AllEntries() {
+		assert.NotContains(t, event.Message, failure)
+		if strings.Contains(event.Message, "3 of 3 operations failed") {
+			related++
+			assert.Equal(t, log.WarnLevel, event.Level)
 		}
 	}
-
-collected:
-	require.Len(t, related, 1)
-	assert.Contains(t, related[0].Payload, "3 failure(s)")
-	assert.Equal(t, log.WARNING, related[0].LogLevel)
+	assert.Equal(t, 1, related)
 }
 
 func TestIPDetectorBatchDetectSkipsWhenProxyWriteTaskIsActive(t *testing.T) {
@@ -932,4 +924,62 @@ func TestIPDetectorBatchDetectMutualExclusionGlobalVsResource(t *testing.T) {
 		close(release)
 		<-done
 	})
+}
+
+func TestDisabledScheduledIPDoesNoWork(t *testing.T) {
+	svc := &ipDetectorImpl{}
+	for _, req := range []*BatchIPDetectorReq{nil, {ProxyIDList: []uint{1}}, {Refresh: true, ProxyIDList: []uint{1}}} {
+		n, err := svc.DetectScheduled(context.Background(), req)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	}
+}
+
+func TestScheduledIPCooldownAndManualRefresh(t *testing.T) {
+	attempts := 0
+	svc := &ipDetectorImpl{TaskManager: task.NewTaskManager(), ProxyIPAddress: &fakeDetectProxyIPRepo{},
+		detectOne: func(ctx context.Context, r *IPDetectorReq) error {
+			attempts++
+			if r.Refresh {
+				return nil
+			}
+			return errors.New("unreachable")
+		}}
+	req := &BatchIPDetectorReq{Enabled: true, ProxyIDList: []uint{7}, IPInfoEnable: true}
+	ctx := context.Background()
+	_, err := svc.DetectScheduled(ctx, req)
+	require.Error(t, err)
+	until, ok := svc.retryAfter.Load(uint(7))
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(36*time.Hour), until.(time.Time), time.Minute)
+	n, err := svc.DetectScheduled(ctx, req)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	require.Equal(t, 1, attempts)
+	svc.retryAfter.Store(uint(7), time.Now().Add(-time.Minute))
+	_, err = svc.DetectScheduled(ctx, req)
+	require.Error(t, err)
+	require.NoError(t, svc.BatchDetect(ctx, &BatchIPDetectorReq{Enabled: true, Refresh: true, ProxyIDList: []uint{7}}))
+	require.Equal(t, 3, attempts)
+	_, ok = svc.retryAfter.Load(uint(7))
+	require.False(t, ok)
+}
+
+func TestScheduledIPRetriesFailedUnlockWithoutReplacingSuccess(t *testing.T) {
+	var captured *IPDetectorReq
+	svc := &ipDetectorImpl{
+		TaskManager:    task.NewTaskManager(),
+		ProxyIPAddress: &fakeDetectProxyIPRepo{latestRecords: []*model.ProxyIPAddress{latestProxyIP(7, 11, "203.0.113.1", "low", "US")}},
+		IPUnlockInfoRepo: &fakeDetectUnlockInfoRepo{byIPAddressID: map[uint][]*model.IPUnlockInfo{11: {
+			{IPAddressesID: 11, AppName: "Netflix", Status: "unlock"},
+			{IPAddressesID: 11, AppName: "TikTok", Status: "fail"},
+		}}},
+		detectOne: func(_ context.Context, r *IPDetectorReq) error { captured = r; return nil },
+	}
+	n, err := svc.DetectScheduled(context.Background(), &BatchIPDetectorReq{Enabled: true, ProxyIDList: []uint{7}, IPInfoEnable: true, APPUnlockEnable: true})
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.False(t, captured.IPInfoEnable)
+	require.True(t, captured.APPUnlockEnable)
+	require.Equal(t, map[string]bool{"Netflix": true}, captured.IPProxy.KnownUnlock)
 }

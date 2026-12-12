@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"fmt"
 	"passwall/internal/model"
 	"strings"
@@ -27,6 +28,7 @@ type SpeedTestHistoryRepository interface {
 	BatchFindByProxyIDList(proxyIDList []uint) (map[uint][]model.SpeedTestHistory, error)
 	BatchFindLatestSummariesByProxyIDList(proxyIDList []uint, limit int) (map[uint][]SpeedTestHistorySummary, error)
 	FindByTimeRange(proxyID uint, startTime, endTime time.Time) ([]*model.SpeedTestHistory, error)
+	SaveSpeedTestResult(ctx context.Context, history *model.SpeedTestHistory, status model.ProxyStatus) error
 	Create(history *model.SpeedTestHistory) error
 	Delete(id uint) error
 	DeleteByProxyID(proxyID uint) error
@@ -196,6 +198,32 @@ func (r *GormSpeedTestHistoryRepository) FindByTimeRange(proxyID uint, startTime
 		return nil, err
 	}
 	return histories, nil
+}
+
+// SaveSpeedTestResult 同时写入节点和历史，避免不完整的样本进入自动封禁窗口。
+func (r *GormSpeedTestHistoryRepository) SaveSpeedTestResult(ctx context.Context, history *model.SpeedTestHistory, status model.ProxyStatus) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		update := tx.Model(&model.Proxy{}).
+			Where("id = ? AND status != ?", history.ProxyID, model.ProxyStatusBanned).
+			Updates(map[string]any{
+				"ping": history.Ping, "download_speed": history.DownloadSpeed, "upload_speed": history.UploadSpeed,
+				"latest_test_time": history.TestTime, "status": status,
+			})
+		if update.Error != nil {
+			return update.Error
+		}
+		if update.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		insert := tx.Create(history)
+		if insert.Error != nil {
+			return insert.Error
+		}
+		if insert.RowsAffected != 1 {
+			return fmt.Errorf("expected one speed test history row, got %d", insert.RowsAffected)
+		}
+		return ctx.Err()
+	})
 }
 
 // Create 创建测速历史记录

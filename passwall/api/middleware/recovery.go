@@ -1,7 +1,7 @@
 package middleware
 
 import (
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"net/http"
 	"runtime/debug"
 
@@ -14,7 +14,7 @@ func Recovery() gin.HandlerFunc {
 		defer func() {
 			if err := recover(); err != nil {
 				// 打印错误堆栈信息
-				log.Errorln("panic, error type: %T", err)
+				log.Errorf("panic, error type: %T", err)
 				debug.PrintStack()
 
 				// 返回500响应

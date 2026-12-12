@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 
 	"passwall/internal/adapter/parser"
 	"passwall/internal/adapter/speedtester"
@@ -122,7 +122,7 @@ func (s *proxyTesterImpl) TestProxies(request *TestProxyRequest, async bool) err
 		}
 		testRequest.Concurrent = 1 // 速度测试使用单线程
 	} else {
-		log.Infoln("nothing to do")
+		log.Infof("nothing to do")
 		return nil
 	}
 

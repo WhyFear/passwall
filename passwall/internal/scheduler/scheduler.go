@@ -9,19 +9,23 @@ import (
 	"passwall/internal/service/proxy"
 	"passwall/internal/service/task"
 	"passwall/internal/util"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/metacubex/mihomo/log"
 	"github.com/robfig/cron/v3"
+	log "github.com/sirupsen/logrus"
 
 	"passwall/config"
 )
 
 // Scheduler 定时任务调度器
 type Scheduler struct {
+	globalJobs      map[string]*scheduledCronJob
+	lastRuns        map[string]jobResult
 	cron            *cron.Cron
 	reloadMutex     sync.Mutex
 	jobMutex        sync.Mutex
@@ -40,9 +44,17 @@ type Scheduler struct {
 	sysConfig     config.Config
 }
 
+type scheduledCronJob struct {
+	spec    config.CronJob
+	ctx     context.Context
+	cancel  context.CancelFunc
+	running sync.Mutex
+}
+
 type schedulerCandidate struct {
+	globalJobs    map[string]*scheduledCronJob
 	cron          *cron.Cron
-	jobIDs        map[string]cron.EntryID
+	entryNames    map[cron.EntryID]string
 	customConfigs map[uint]*model.SubscriptionConfig
 }
 
@@ -54,6 +66,7 @@ func NewScheduler() *Scheduler {
 	cancel()
 	return &Scheduler{
 		cron:          newCron(),
+		lastRuns:      make(map[string]jobResult),
 		isRunning:     false,
 		stopContext:   stopped,
 		jobIDs:        make(map[string]cron.EntryID),
@@ -109,6 +122,9 @@ func (s *Scheduler) UpdateSubscriptionJob(subID uint) error {
 	}
 	if subscription == nil || subscription.Status == model.SubscriptionStatusDeleted {
 		subscriptionConfig = nil
+	} else if subscriptionConfig != nil {
+		cfgCopy := *subscriptionConfig
+		subscriptionConfig = &cfgCopy
 	}
 	if subscriptionConfig != nil && subscriptionConfig.AutoUpdate && strings.TrimSpace(subscriptionConfig.UpdateInterval) == "" {
 		return errors.New("subscription update interval is empty")
@@ -138,13 +154,13 @@ func (s *Scheduler) UpdateSubscriptionJob(subID uint) error {
 	if entryID, exists := s.jobIDs[jobName]; exists {
 		s.cron.Remove(entryID)
 		delete(s.jobIDs, jobName)
-		log.Infoln("Removed custom subscription update job %s", jobName)
+		log.Infof("Removed custom subscription update job %s", jobName)
 	}
 
 	// 如果有自定义配置且开启了自动更新，添加新任务
 	if newEntryID != 0 {
 		s.jobIDs[jobName] = newEntryID
-		log.Infoln("Added custom subscription update job %s with schedule %s", jobName, subscriptionConfig.UpdateInterval)
+		log.Infof("Added custom subscription update job %s with schedule %s", jobName, subscriptionConfig.UpdateInterval)
 	}
 	return nil
 }
@@ -162,32 +178,82 @@ func (s *Scheduler) Init(sysConfig config.Config) error {
 	s.reloadMutex.Lock()
 	defer s.reloadMutex.Unlock()
 
+	sysConfig.WebhookPrivateTargets = append([]config.WebhookPrivateTarget(nil), sysConfig.WebhookPrivateTargets...)
+	for i, target := range sysConfig.WebhookPrivateTargets {
+		sysConfig.WebhookPrivateTargets[i].IPs = slices.Clone(target.IPs)
+	}
 	candidate, err := s.buildCandidate(sysConfig)
 	if err != nil {
 		return err
 	}
 
-	s.jobMutex.Lock()
-	oldCron := s.cron
-	wasRunning := s.isRunning
-	s.isRunning = false
-	s.jobMutex.Unlock()
-	if wasRunning {
-		<-oldCron.Stop().Done()
+	// 先取消所有已撤销的任务，再等待退出。此时不能持有任务写结果所需的 jobMutex。
+	keep := s.unchangedJobs(sysConfig, candidate)
+	for name, old := range s.globalJobs {
+		if !keep[name] {
+			old.cancel()
+		}
+	}
+	for name, old := range s.globalJobs {
+		if keep[name] {
+			candidate.globalJobs[name] = old
+		} else {
+			old.running.Lock()
+			old.running.Unlock()
+		}
 	}
 
 	s.jobMutex.Lock()
+	defer s.jobMutex.Unlock()
+	for name, id := range s.jobIDs {
+		if !keep[name] {
+			s.cron.Remove(id)
+			delete(s.jobIDs, name)
+			delete(s.lastRuns, name)
+		}
+	}
 	s.configMutex.Lock()
-	s.cron = candidate.cron
-	s.jobIDs = candidate.jobIDs
 	s.customConfigs = candidate.customConfigs
 	s.sysConfig = sysConfig
 	s.configMutex.Unlock()
+	s.globalJobs = candidate.globalJobs
+	for _, entry := range candidate.cron.Entries() {
+		name := candidate.entryNames[entry.ID]
+		if keep[name] {
+			continue
+		}
+		if job := s.globalJobs[name]; job != nil {
+			job.ctx, job.cancel = context.WithCancel(context.Background())
+		}
+		s.jobIDs[name] = s.cron.Schedule(entry.Schedule, entry.Job)
+	}
 	s.cron.Start()
 	s.isRunning = true
 	s.stopContext = nil
-	s.jobMutex.Unlock()
 	return nil
+}
+
+// 复用原 cron entry 才能保留防重入锁、执行时间和上次结果。
+func (s *Scheduler) unchangedJobs(cfg config.Config, next *schedulerCandidate) map[string]bool {
+	keep := make(map[string]bool)
+	if !s.isRunning {
+		<-s.stopContext.Done()
+		return keep
+	}
+	sameTargets := reflect.DeepEqual(s.sysConfig.WebhookPrivateTargets, cfg.WebhookPrivateTargets)
+	for name, job := range next.globalJobs {
+		old := s.globalJobs[name]
+		keep[name] = old != nil && reflect.DeepEqual(old.spec, job.spec) && (len(job.spec.Webhook) == 0 || sameTargets)
+	}
+	sameProxy := s.sysConfig.Proxy == cfg.Proxy
+	keep["default_sub_update"] = s.sysConfig.DefaultSub == cfg.DefaultSub && (!cfg.DefaultSub.UseProxy || sameProxy)
+	for id, sub := range next.customConfigs {
+		old := s.customConfigs[id]
+		keep["sub_update_"+strconv.FormatUint(uint64(id), 10)] = old != nil &&
+			old.AutoUpdate == sub.AutoUpdate && old.UpdateInterval == sub.UpdateInterval &&
+			old.UseProxy == sub.UseProxy && (!sub.UseProxy || sameProxy)
+	}
+	return keep
 }
 
 func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate, error) {
@@ -196,26 +262,35 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 	}
 
 	candidate := &schedulerCandidate{
+		globalJobs:    make(map[string]*scheduledCronJob, len(sysConfig.CronJobs)),
 		cron:          newCron(),
-		jobIDs:        make(map[string]cron.EntryID),
+		entryNames:    make(map[cron.EntryID]string),
 		customConfigs: make(map[uint]*model.SubscriptionConfig),
 	}
-	jobNames := make(map[string]struct{}, len(sysConfig.CronJobs))
+	executor := *s.jobExecutor
+	executor.webhookClient = util.NewWebhookClient(sysConfig.WebhookPrivateTargets...)
 
 	// 添加任务
 	for _, job := range sysConfig.CronJobs {
 		if strings.TrimSpace(job.Name) == "" || job.Name == "default_sub_update" || strings.HasPrefix(job.Name, "sub_update_") {
 			return nil, fmt.Errorf("invalid or reserved cron job name %q", job.Name)
 		}
-		if _, exists := jobNames[job.Name]; exists {
+		if _, exists := candidate.globalJobs[job.Name]; exists {
 			return nil, fmt.Errorf("duplicate cron job name %q", job.Name)
 		}
-		jobNames[job.Name] = struct{}{}
-
-		// 创建任务闭包
-		jobConfig := job // 创建副本避免闭包问题
-		entryID, err := candidate.cron.AddFunc(jobConfig.Schedule, func() {
-			s.jobExecutor.Execute(jobConfig)
+		job.Webhook = append([]config.WebhookConfig(nil), job.Webhook...)
+		state := &scheduledCronJob{spec: job}
+		candidate.globalJobs[job.Name] = state
+		entryID, err := candidate.cron.AddFunc(job.Schedule, func() {
+			state.running.Lock()
+			defer state.running.Unlock()
+			if state.ctx.Err() != nil {
+				return
+			}
+			result := executor.Execute(state.ctx, state.spec)
+			s.jobMutex.Lock()
+			s.lastRuns[job.Name] = result
+			s.jobMutex.Unlock()
 		})
 
 		if err != nil {
@@ -223,7 +298,7 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 		}
 
 		// 存储任务ID
-		candidate.jobIDs[job.Name] = entryID
+		candidate.entryNames[entryID] = job.Name
 	}
 
 	// 处理订阅更新任务
@@ -248,7 +323,8 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 		if _, exists := candidate.customConfigs[cfg.SubscriptionID]; exists {
 			return nil, fmt.Errorf("duplicate subscription config %d", cfg.SubscriptionID)
 		}
-		candidate.customConfigs[cfg.SubscriptionID] = cfg
+		cfgCopy := *cfg
+		candidate.customConfigs[cfg.SubscriptionID] = &cfgCopy
 	}
 
 	// 2. 注册有个性化配置的任务
@@ -265,7 +341,7 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 			if err != nil {
 				return nil, fmt.Errorf("add custom subscription job %d: %w", subID, err)
 			}
-			candidate.jobIDs["sub_update_"+strconv.FormatUint(uint64(subID), 10)] = entryID
+			candidate.entryNames[entryID] = "sub_update_" + strconv.FormatUint(uint64(subID), 10)
 		}
 	}
 
@@ -276,7 +352,7 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 	if sysConfig.DefaultSub.AutoUpdate {
 		entryID, err := candidate.cron.AddFunc(sysConfig.DefaultSub.Interval, func() {
 			ctx := context.Background()
-			log.Infoln("Executing default subscription update job (filtered)")
+			log.Infof("Executing default subscription update job (filtered)")
 
 			// 构造下载选项
 			var opts *util.DownloadOptions
@@ -289,7 +365,7 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 			for afterID := uint(0); ; {
 				subscriptions, err := s.subsManager.GetSubscriptionsAfterID(afterID, schedulerBatchSize)
 				if err != nil {
-					log.Errorln("Failed to get subscriptions for default update: %v", err)
+					log.Errorf("Failed to get subscriptions for default update: %T", err)
 					return
 				}
 				for _, sub := range subscriptions {
@@ -298,7 +374,7 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 					s.configMutex.RUnlock()
 					if !hasCustom {
 						if err := s.subsManager.RefreshSubscriptionAsync(ctx, sub.ID, opts); err != nil {
-							log.Errorln("Default subscription update failed for sub %d: %v", sub.ID, err)
+							log.Errorf("Default subscription update failed for sub %d: %T", sub.ID, err)
 						}
 					}
 				}
@@ -312,7 +388,7 @@ func (s *Scheduler) buildCandidate(sysConfig config.Config) (*schedulerCandidate
 		if err != nil {
 			return nil, fmt.Errorf("add default subscription update job: %w", err)
 		}
-		candidate.jobIDs["default_sub_update"] = entryID
+		candidate.entryNames[entryID] = "default_sub_update"
 	}
 	return candidate, nil
 }
@@ -321,7 +397,7 @@ func addCustomSubJob(target *cron.Cron, subsManager proxy.SubscriptionManager, s
 	// 使用闭包捕获
 	return target.AddFunc(subCfg.UpdateInterval, func() {
 		ctx := context.Background()
-		log.Infoln("Executing custom subscription update job for sub %d", subID)
+		log.Infof("Executing custom subscription update job for sub %d", subID)
 
 		var opts *util.DownloadOptions
 		if subCfg.UseProxy && proxyConfig.Enabled && proxyConfig.URL != "" {
@@ -331,7 +407,7 @@ func addCustomSubJob(target *cron.Cron, subsManager proxy.SubscriptionManager, s
 		}
 
 		if err := subsManager.RefreshSubscriptionAsync(ctx, subID, opts); err != nil {
-			log.Errorln("Custom subscription update failed for sub %d: %v", subID, err)
+			log.Errorf("Custom subscription update failed for sub %d: %T", subID, err)
 		}
 	})
 }
@@ -347,6 +423,9 @@ func (s *Scheduler) BeginStop() context.Context {
 		return s.stopContext
 	}
 	s.isRunning = false
+	for _, job := range s.globalJobs {
+		job.cancel()
+	}
 	s.stopContext = s.cron.Stop()
 	return s.stopContext
 }
@@ -354,7 +433,7 @@ func (s *Scheduler) BeginStop() context.Context {
 // Stop 停止调度器并等待正在执行的任务完成。
 func (s *Scheduler) Stop() {
 	<-s.BeginStop().Done()
-	log.Infoln("Scheduler stopped")
+	log.Infof("Scheduler stopped")
 }
 
 // GetStatus 获取调度器状态
@@ -372,6 +451,9 @@ func (s *Scheduler) GetStatus() map[string]interface{} {
 		jobStatus := make(map[string]interface{})
 		jobStatus["next_run"] = entry.Next.Format(time.RFC3339)
 		jobStatus["prev_run"] = entry.Prev.Format(time.RFC3339)
+		if result, ok := s.lastRuns[name]; ok {
+			jobStatus["last_run"] = result
+		}
 		jobs[name] = jobStatus
 	}
 

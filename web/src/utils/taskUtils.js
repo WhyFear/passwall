@@ -24,7 +24,6 @@ export const fetchTaskStatus = async (taskType, setTaskStatus) => {
       setTaskStatus(null);
     }
   } catch (error) {
-    console.error(`获取${taskType}任务状态失败:`, error);
     setTaskStatus(null);
   }
 };
@@ -42,6 +41,5 @@ export const stopTask = async (taskType, setTaskStatus) => {
     await fetchTaskStatus(taskType, setTaskStatus);
   } catch (error) {
     message.error(`停止任务失败: ${error.message}`);
-    console.error(error);
   }
 };

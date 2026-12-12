@@ -10,7 +10,7 @@ func TestGetClashProxyClientRejectsInvalidConfig(t *testing.T) {
 		Config: `{"invalid":true}`,
 	}
 
-	client := GetClashProxyClient(proxyConfig, 5*time.Second)
+	client, _ := newProxyClient(proxyConfig, 5*time.Second)
 	if client != nil {
 		t.Fatal("expected invalid clash config to return nil client")
 	}

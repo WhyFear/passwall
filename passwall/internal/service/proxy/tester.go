@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"passwall/internal/adapter/speedtester"
@@ -11,7 +12,7 @@ import (
 	"passwall/internal/repository"
 	"passwall/internal/service/task"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -66,22 +67,18 @@ func (t *testerImpl) TestProxy(ctx context.Context, proxy *model.Proxy) (*model.
 	// 获取速度测试器
 	tester, err := t.speedTesterFactory.GetSpeedTester(proxy.Type)
 	if err != nil || tester == nil {
-		return nil, fmt.Errorf("获取测速器失败: %w", err)
+		return nil, speedtester.ErrUnsupported
 	}
 
 	// 测试代理
 	result, err := tester.Test(ctx, proxy)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		log.Errorln("测试代理失败[代理ID:%d]: %v", proxy.ID, err)
 		return nil, err
 	}
 
 	// 检查结果
 	if result == nil {
-		return nil, fmt.Errorf("测试结果为空")
+		return nil, speedtester.ErrInvalidConfig
 	}
 
 	return result, nil
@@ -96,6 +93,31 @@ func (t *testerImpl) TestProxies(ctx context.Context, request *TestRequest, asyn
 		ctx = context.Background()
 	}
 
+	// 开始任务：单代理使用资源级任务，批量/筛选使用全局任务
+	spec := task.GlobalSpec(task.TaskTypeSpeedTest, 0)
+	if len(request.ProxyIDs) == 1 {
+		spec.ResourceID = uint(request.ProxyIDs[0])
+		for j := range spec.Accesses {
+			spec.Accesses[j].ResourceID = spec.ResourceID
+		}
+	}
+	taskRun, started := task.StartRunWithSpec(ctx, t.taskManager, spec)
+	if !started {
+		return task.ErrTaskConflict
+	}
+
+	// Claim access before reading so a concurrent ban cannot be undone by stale results.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			taskRun.FinishWithContextMessage("")
+		}
+	}()
+	ctx = taskRun.Context()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	// 根据请求参数获取需要测试的代理
 	var proxies []*model.Proxy
 	var err error
@@ -106,10 +128,9 @@ func (t *testerImpl) TestProxies(ctx context.Context, request *TestRequest, asyn
 		for _, id := range request.ProxyIDs {
 			proxy, err := t.proxyRepo.FindByID(uint(id))
 			if err != nil {
-				log.Warnln("获取代理失败[ID:%d]: %v", id, err)
-				continue
+				return fmt.Errorf("获取代理失败[ID:%d]: %w", id, err)
 			}
-			if proxy != nil {
+			if proxy != nil && proxy.Status != model.ProxyStatusBanned {
 				proxies = append(proxies, proxy)
 			}
 		}
@@ -129,39 +150,11 @@ func (t *testerImpl) TestProxies(ctx context.Context, request *TestRequest, asyn
 
 	// 如果没有代理需要测试，直接返回
 	if len(proxies) == 0 {
-		log.Infoln("没有找到需要测试的代理")
+		log.Infof("没有找到需要测试的代理")
 		return nil
 	}
 
-	// 开始任务：单代理使用资源级任务，批量/筛选使用全局任务
-	taskType := task.TaskTypeSpeedTest
-	var spec task.TaskSpec
-	if len(request.ProxyIDs) == 1 {
-		proxyID := uint(request.ProxyIDs[0])
-		spec = task.TaskSpec{
-			Type:       taskType,
-			ResourceID: proxyID,
-			Total:      len(proxies),
-			Accesses: []task.TaskAccess{
-				{Resource: task.ResourceProxies, ResourceID: proxyID, Mode: task.AccessModeWrite},
-				{Resource: task.ResourceSpeedHistory, ResourceID: proxyID, Mode: task.AccessModeWrite},
-			},
-		}
-	} else {
-		spec = task.TaskSpec{
-			Type:  taskType,
-			Total: len(proxies),
-			Accesses: []task.TaskAccess{
-				{Resource: task.ResourceProxies, Mode: task.AccessModeWrite},
-				{Resource: task.ResourceSpeedHistory, Mode: task.AccessModeWrite},
-			},
-		}
-	}
-	taskRun, started := task.StartRunWithSpec(ctx, t.taskManager, spec)
-	if !started {
-		return task.ErrTaskConflict
-	}
-
+	taskRun.UpdateTotal(len(proxies))
 	// 设置并发数
 	concurrent := request.Concurrent
 	if concurrent <= 0 {
@@ -169,143 +162,93 @@ func (t *testerImpl) TestProxies(ctx context.Context, request *TestRequest, asyn
 	}
 
 	if async {
+		handedOff = true
 		go t.runTests(taskRun, proxies, concurrent)
-	} else {
-		t.runTests(taskRun, proxies, concurrent)
+		return nil
 	}
-
-	return nil
+	return t.runTests(taskRun, proxies, concurrent)
 }
 
-// runTests 多线程执行测试
-func (t *testerImpl) runTests(taskRun *task.TaskRun, proxies []*model.Proxy, concurrent int) {
-	var finishMessage string
+func (t *testerImpl) runTests(run *task.TaskRun, proxies []*model.Proxy, concurrent int) (err error) {
 	defer func() {
-		if r := recover(); r != nil {
-			finishMessage = fmt.Sprintf("测试代理任务发生panic: %v", r)
-			log.Errorln("%s", finishMessage)
+		if recover() != nil {
+			err = errors.New("speed test panic")
 		}
-		taskRun.FinishWithContextMessage(finishMessage)
-		log.Infoln("测试任务执行完毕")
+		message := ""
+		if err != nil {
+			message = err.Error()
+			log.Warnf("测速任务异常: %s", message)
+		}
+		run.FinishWithContextMessage(message)
 	}()
-
-	// 使用限制并发的context
-	taskCtx := taskRun.Context()
-	eg, groupCtx := errgroup.WithContext(taskCtx)
-	eg.SetLimit(concurrent)
-
-	for _, proxy := range proxies {
-		if taskCtx.Err() != nil || groupCtx.Err() != nil {
-			log.Infoln("测试任务已被取消，停止处理剩余代理")
+	ctx := run.Context()
+	var failures, skipped atomic.Int32
+	var group errgroup.Group
+	group.SetLimit(concurrent)
+	for _, p := range proxies {
+		if ctx.Err() != nil {
 			break
 		}
-
-		p := proxy // 创建局部变量避免闭包问题
-		eg.Go(func() error {
-			if taskCtx.Err() != nil {
-				return taskCtx.Err()
+		group.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
 			}
-			if groupCtx.Err() != nil {
-				return groupCtx.Err()
+			defer run.IncrementProgress("")
+			if err := t.testProxyAndUpdateDB(ctx, p); err != nil && ctx.Err() == nil {
+				if errors.Is(err, speedtester.ErrUnsupported) || errors.Is(err, speedtester.ErrInvalidConfig) {
+					skipped.Add(1)
+				} else {
+					failures.Add(1)
+				}
+				log.Warnf("测速跳过或写入失败[代理ID:%d]: %s", p.ID, err)
 			}
-
-			defer func() {
-				taskRun.IncrementProgress("")
-			}()
-			t.testProxyAndUpdateDB(taskCtx, p)
 			return nil
 		})
 	}
-
-	// 等待所有任务完成或被取消
-	waitCh := make(chan struct{})
-	go func() {
-		_ = eg.Wait()
-		close(waitCh)
-	}()
-
-	// 处理完成或取消情况
-	select {
-	case <-taskCtx.Done():
-		if errors.Is(taskCtx.Err(), context.Canceled) {
-			finishMessage = task.TaskCanceledMessage
-			log.Infoln("任务已被取消，等待正在进行的测试完成")
-		} else {
-			finishMessage = task.TaskTerminatedMessage
-		}
-
-		<-waitCh
-		log.Infoln("所有测试已停止")
-	case <-waitCh:
-		log.Infoln("所有测试已完成")
+	_ = group.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
+	if failed, omitted := int(failures.Load()), int(skipped.Load()); failed+omitted > 0 {
+		return &task.BatchError{Failed: failed, Skipped: omitted, Total: len(proxies)}
+	}
+	return nil
 }
 
-// testProxyAndUpdateDB 测试单个代理并更新数据库
-func (t *testerImpl) testProxyAndUpdateDB(ctx context.Context, p *model.Proxy) {
-	testTime := time.Now()
+func (t *testerImpl) testProxyAndUpdateDB(ctx context.Context, p *model.Proxy) (retErr error) {
 	defer func() {
-		if r := recover(); r != nil {
-			log.Errorln("测试代理过程中发生panic[代理ID:%d]: %v", p.ID, r)
-			p.Ping = 0
-			p.DownloadSpeed = 0
-			p.UploadSpeed = 0
-			p.Status = model.ProxyStatusFailed
-			p.LatestTestTime = &testTime
-			t.persistTestOutcome(p, testTime)
+		if recover() != nil {
+			retErr = errors.New("speed tester panic")
 		}
 	}()
-
-	// 测试代理
+	testTime := time.Now()
 	result, err := t.TestProxy(ctx, p)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			log.Infoln("测试代理已取消[代理ID:%d]", p.ID)
-			return
-		}
-		log.Errorln("测试代理失败[代理ID:%d]: %v", p.ID, err)
-		p.Ping = 0
-		p.DownloadSpeed = 0
-		p.UploadSpeed = 0
-		p.Status = model.ProxyStatusFailed
-		p.LatestTestTime = &testTime
-		t.persistTestOutcome(p, testTime)
-		return
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-
-	log.Infoln("测试代理[代理ID:%d 名称:%v]结果: Ping=%dms, 下载=%v, 上传=%v",
-		p.ID, p.Name, result.Ping, formatSpeed(result.DownloadSpeed), formatSpeed(result.UploadSpeed))
-
-	// 更新代理状态
-	p.Ping = result.Ping
-	p.DownloadSpeed = result.DownloadSpeed
-	p.UploadSpeed = result.UploadSpeed
-	p.Status = model.ProxyStatusOK
-	p.LatestTestTime = &testTime
-
-	if result.DownloadSpeed == 0 {
-		log.Debugln("测试代理[代理ID:%d 名称:%v]无速度", p.ID, p.Name)
-		p.Status = model.ProxyStatusFailed
+	switch {
+	case errors.Is(err, speedtester.ErrUnsupported):
+		return speedtester.ErrUnsupported
+	case errors.Is(err, speedtester.ErrInvalidConfig):
+		return speedtester.ErrInvalidConfig
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return context.Canceled
+	case err != nil:
+		result = &model.SpeedTestResult{}
 	}
-
-	t.persistTestOutcome(p, testTime)
-}
-
-func (t *testerImpl) persistTestOutcome(p *model.Proxy, testTime time.Time) {
-	speedTestHistory := &model.SpeedTestHistory{
-		ProxyID:       p.ID,
-		Ping:          p.Ping,
-		DownloadSpeed: p.DownloadSpeed,
-		UploadSpeed:   p.UploadSpeed,
-		TestTime:      testTime,
-		CreatedAt:     time.Now(),
+	status := model.ProxyStatusOK
+	if result.DownloadSpeed <= 0 {
+		status = model.ProxyStatusFailed
 	}
-	if err := t.speedTestHistoryRepo.Create(speedTestHistory); err != nil {
-		log.Errorln("保存测速历史记录失败: %v", err)
+	history := &model.SpeedTestHistory{
+		ProxyID: p.ID, Ping: result.Ping, DownloadSpeed: result.DownloadSpeed, UploadSpeed: result.UploadSpeed,
+		TestTime: testTime, CreatedAt: time.Now(),
 	}
-	if err := t.proxyRepo.UpdateSpeedTestInfo(p); err != nil {
-		log.Errorln("更新代理数据失败[代理ID:%d]: %v", p.ID, err)
+	if err := t.speedTestHistoryRepo.SaveSpeedTestResult(ctx, history, status); err != nil {
+		return fmt.Errorf("save speed test result: %T", err)
 	}
+	log.Debugf("测速[代理ID:%d] Ping=%dms, 下载=%v, 上传=%v", p.ID, result.Ping, formatSpeed(result.DownloadSpeed), formatSpeed(result.UploadSpeed))
+	return nil
 }
 
 // formatSpeed 格式化速度

@@ -13,7 +13,8 @@ import (
 	"passwall/internal/model"
 	"passwall/internal/repository"
 
-	"github.com/metacubex/mihomo/log"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -98,24 +99,24 @@ func TestProxySyncerCreatesUpdatesSkipsAndDeduplicates(t *testing.T) {
 }
 
 func TestDedupeProxiesDoesNotLogPassword(t *testing.T) {
-	events := log.Subscribe()
-	defer log.UnSubscribe(events)
+	oldHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	defer log.StandardLogger().ReplaceHooks(oldHooks)
+	events := test.NewGlobal()
 	proxy := &model.Proxy{Domain: "example.test", Port: 443, Password: "password-secret"}
 
 	result := dedupeProxies([]*model.Proxy{proxy, proxy})
 
 	require.Len(t, result, 1)
-	select {
-	case event := <-events:
-		assert.NotContains(t, strings.ToLower(event.Payload), "password-secret")
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for dedupe log")
+	require.NotEmpty(t, events.AllEntries())
+	for _, event := range events.AllEntries() {
+		assert.NotContains(t, strings.ToLower(event.Message), "password-secret")
 	}
 }
 
 func TestProxySyncerReturnsParserErrors(t *testing.T) {
-	events := log.Subscribe()
-	defer log.UnSubscribe(events)
+	oldHooks := log.StandardLogger().ReplaceHooks(make(log.LevelHooks))
+	defer log.StandardLogger().ReplaceHooks(oldHooks)
+	events := test.NewGlobal()
 	syncer := newProxySyncer(&fakeParserFactory{err: errors.New("GET https://example.test?token=parser-secret")}, &fakeProxySyncRepository{})
 
 	result, err := syncer.Sync(context.Background(), &model.Subscription{Type: model.SubscriptionTypeClash}, []byte("content"))
@@ -124,11 +125,9 @@ func TestProxySyncerReturnsParserErrors(t *testing.T) {
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "获取解析器失败")
 	assert.NotContains(t, err.Error(), "parser-secret")
-	select {
-	case event := <-events:
-		assert.NotContains(t, event.Payload, "parser-secret")
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for parser error log")
+	require.NotEmpty(t, events.AllEntries())
+	for _, event := range events.AllEntries() {
+		assert.NotContains(t, event.Message, "parser-secret")
 	}
 }
 
